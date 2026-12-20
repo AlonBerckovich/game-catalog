@@ -1,0 +1,6 @@
+## GameDeck P4 kiosk dependencies
+dependencies:
+  idf: ">=5.4"
+  lvgl/lvgl: "9.5.*"
+  espressif/esp_hosted: "^2.12.0"
+  espressif/esp_wifi_remote: "*"

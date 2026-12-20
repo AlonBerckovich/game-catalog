@@ -1,0 +1,10 @@
+# GameDeck IoT - target pages (one per line)
+# -----------------------------------------
+# A *category* URL  -> all games found on that category (pagination is followed).
+# A *product* URL   -> that single game (must contain /brand/ in the path).
+# Lines starting with # are ignored. The file is re-read on every sync.
+
+https://www.bug.co.il/playstation5
+https://www.bug.co.il/playstation/
+https://www.bug.co.il/nintendo-switch/
+https://www.bug.co.il/xboxseriesx

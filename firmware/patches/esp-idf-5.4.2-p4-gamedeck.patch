@@ -1,0 +1,88 @@
+diff --git a/components/freertos/esp_additions/idf_additions.c b/components/freertos/esp_additions/idf_additions.c
+index c320e396..92e41d6d 100644
+--- a/components/freertos/esp_additions/idf_additions.c
++++ b/components/freertos/esp_additions/idf_additions.c
+@@ -1,4 +1,4 @@
+-/*
++﻿/*
+  * SPDX-FileCopyrightText: 2023-2025 Espressif Systems (Shanghai) CO LTD
+  *
+  * SPDX-License-Identifier: Apache-2.0
+@@ -54,8 +54,9 @@
+             goto err;
+         }
+ 
+-        /* Create the task using static creation API*/
+-        xHandle = xTaskCreateStaticPinnedToCore( pvTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxStack, pxTaskBuffer, xCoreID );
++        /* Create the task using static creation API.
++         * usStackDepth is documented in bytes; the kernel expects words. */
++        xHandle = xTaskCreateStaticPinnedToCore( pvTaskCode, pcName, usStackDepth / sizeof( StackType_t ), pvParameters, uxPriority, pxStack, pxTaskBuffer, xCoreID );
+ 
+         if( xHandle == NULL )
+         {
+@@ -165,7 +166,7 @@ err:
+              *
+              * 2. Have a post deletion hook/callback from the IDLE task to notify higher layers when it is safe to
+              *    perform activities such as clearing up the TCB and stack memories. (IDF-10522) */
+-            if( xTaskCreatePinnedToCore( ( TaskFunction_t ) prvTaskDeleteWithCapsTask, "prvTaskDeleteWithCapsTask", configMINIMAL_STACK_SIZE, xCurrentTaskHandle, uxTaskPriorityGet( xTaskToDelete ), NULL, xPortGetCoreID() ) != pdFAIL )
++            if( xTaskCreatePinnedToCore( ( TaskFunction_t ) prvTaskDeleteWithCapsTask, "prvTaskDeleteWithCapsTask", configMINIMAL_STACK_SIZE * 4, xCurrentTaskHandle, uxTaskPriorityGet( xTaskToDelete ), NULL, xPortGetCoreID() ) != pdFAIL )
+             {
+                 /* Although the current task should get preemted immediately when prvTaskDeleteWithCapsTask is created,
+                  * for safety, we suspend the current task and wait for prvTaskDeleteWithCapsTask to delete it. */
+diff --git a/components/freertos/port_common.c b/components/freertos/port_common.c
+index cfab34ba..0078c8db 100644
+--- a/components/freertos/port_common.c
++++ b/components/freertos/port_common.c
+@@ -1,4 +1,4 @@
+-/*
++﻿/*
+  * SPDX-FileCopyrightText: 2021-2024 Espressif Systems (Shanghai) CO LTD
+  *
+  * SPDX-License-Identifier: Apache-2.0
+@@ -40,11 +40,11 @@ void vApplicationGetIdleTaskMemory(StaticTask_t **ppxIdleTaskTCBBuffer,
+ #if (portSTACK_GROWTH > 0)
+     {
+         pxTCBBufferTemp = pvPortMalloc(sizeof(StaticTask_t));
+-        pxStackBufferTemp = pvPortMalloc(configMINIMAL_STACK_SIZE);
++        pxStackBufferTemp = pvPortMalloc(configMINIMAL_STACK_SIZE * sizeof(StackType_t));
+     }
+ #else /* portSTACK_GROWTH */
+     {
+-        pxStackBufferTemp = pvPortMalloc(configMINIMAL_STACK_SIZE);
++        pxStackBufferTemp = pvPortMalloc(configMINIMAL_STACK_SIZE * sizeof(StackType_t));
+         pxTCBBufferTemp = pvPortMalloc(sizeof(StaticTask_t));
+     }
+ #endif /* portSTACK_GROWTH */
+@@ -84,11 +84,11 @@ void vApplicationGetTimerTaskMemory(StaticTask_t **ppxTimerTaskTCBBuffer,
+ #if (portSTACK_GROWTH > 0)
+     {
+         pxTCBBufferTemp = pvPortMalloc(sizeof(StaticTask_t));
+-        pxStackBufferTemp = pvPortMalloc(configTIMER_TASK_STACK_DEPTH);
++        pxStackBufferTemp = pvPortMalloc(configTIMER_TASK_STACK_DEPTH * sizeof(StackType_t));
+     }
+ #else /* portSTACK_GROWTH */
+     {
+-        pxStackBufferTemp = pvPortMalloc(configTIMER_TASK_STACK_DEPTH);
++        pxStackBufferTemp = pvPortMalloc(configTIMER_TASK_STACK_DEPTH * sizeof(StackType_t));
+         pxTCBBufferTemp = pvPortMalloc(sizeof(StaticTask_t));
+     }
+ #endif /* portSTACK_GROWTH */
+diff --git a/components/heap/port/esp32p4/memory_layout.c b/components/heap/port/esp32p4/memory_layout.c
+index dadd34a7..6441dc25 100644
+--- a/components/heap/port/esp32p4/memory_layout.c
++++ b/components/heap/port/esp32p4/memory_layout.c
+@@ -1,4 +1,4 @@
+-/*
++﻿/*
+  * SPDX-FileCopyrightText: 2023-2024 Espressif Systems (Shanghai) CO LTD
+  *
+  * SPDX-License-Identifier: Apache-2.0
+@@ -57,7 +57,7 @@ const soc_memory_type_desc_t soc_memory_types[SOC_MEMORY_TYPE_NUM] = {
+     /*                       Mem Type Name  | High Priority Matching                     | Medium Priority Matching                     | Low Priority Matching */
+     [SOC_MEMORY_TYPE_L2MEM]  = { "RAM",     { MALLOC_L2MEM_BASE_CAPS | MALLOC_CAP_SIMD,    0,                                             0 }},
+     [SOC_MEMORY_TYPE_SPIRAM] = { "SPIRAM",  { MALLOC_CAP_SPIRAM,                           0,                                             ESP32P4_MEM_COMMON_CAPS | MALLOC_CAP_SIMD }},
+-    [SOC_MEMORY_TYPE_TCM]    = { "TCM",     { MALLOC_CAP_TCM,                              ESP32P4_MEM_COMMON_CAPS | MALLOC_CAP_INTERNAL, 0 }},
++    [SOC_MEMORY_TYPE_TCM]    = { "TCM",     { MALLOC_CAP_32BIT,                            MALLOC_CAP_32BIT | MALLOC_CAP_INTERNAL, 0 }},
+     [SOC_MEMORY_TYPE_RTCRAM] = { "RTCRAM",  { MALLOC_CAP_RTCRAM,                           0,                                             MALLOC_RTCRAM_BASE_CAPS}},
+ };
+ 

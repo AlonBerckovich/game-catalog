@@ -1,0 +1,13 @@
+# Runtime dependencies for GameDeck Server
+# Install with:  python -m pip install -r requirements.txt
+#
+# (PyInstaller is only needed to build the .exe - see build_exe.bat)
+
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+pillow>=10.0.0
+python-bidi>=0.6.0
+
+# Optional: only needed if Bug.co.il ever puts a Cloudflare challenge in front of
+# the pages. Enable it in config.json under  "bug": { "use_cloudscraper": true }
+# cloudscraper>=1.2.71

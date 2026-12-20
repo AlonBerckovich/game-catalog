@@ -1,0 +1,24 @@
+# Build artifacts & IDF managed components
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# Local Wi-Fi secrets (never commit!)
+firmware/main/wifi_secrets.h
+
+# Flash binaries & runtime caches
+*.bin
+*.elf
+*.map
+*.log
+server/config.json
+server/catalog.json
+server/media_cache.json
+server/holon_stock_cache.json
+server/images/
+server/thumbs/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

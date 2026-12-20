@@ -1,0 +1,117 @@
+<svg width="1280" height="720" viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0070d1"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.10"/>
+    </filter>
+    <style>
+      .title { font: 700 30px 'Segoe UI', Arial, sans-serif; fill: #0f172a; }
+      .sub { font: 400 15px 'Segoe UI', Arial, sans-serif; fill: #64748b; }
+      .box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.2; }
+      .head { font: 700 16px 'Segoe UI', Arial, sans-serif; fill: #ffffff; }
+      .body { font: 400 14px 'Segoe UI', Arial, sans-serif; fill: #334155; }
+      .small { font: 400 12px 'Segoe UI', Arial, sans-serif; fill: #64748b; }
+      .label { font: 600 12px 'Segoe UI', Arial, sans-serif; fill: #475569; }
+      .innerTitle { font: 700 15px 'Segoe UI', Arial, sans-serif; fill: #0f172a; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="720" fill="#f8fafc"/>
+  <text x="40" y="50" class="title">GameDeck IoT — System Architecture</text>
+  <text x="40" y="78" class="sub">ESP32-P4-C6 7" kiosk · BUG Holon Mall (Branch 40) · SAP allowlist pilot · December 2026</text>
+
+  <!-- BUG site -->
+  <g filter="url(#shadow)">
+    <rect x="40" y="140" width="240" height="110" rx="14" class="box"/>
+    <path d="M40 154 a14 14 0 0 1 14 -14 h212 a14 14 0 0 1 14 14 v28 h-240 z" fill="#e60012"/>
+    <text x="160" y="170" text-anchor="middle" class="head">BUG.co.il</text>
+    <text x="60" y="205" class="body">Product pages, titles,</text>
+    <text x="60" y="225" class="body">prices, sale prices, art</text>
+    <text x="60" y="245" class="small">https://www.bug.co.il</text>
+  </g>
+
+  <!-- SAP -->
+  <g filter="url(#shadow)">
+    <rect x="40" y="420" width="240" height="110" rx="14" class="box"/>
+    <path d="M40 434 a14 14 0 0 1 14 -14 h212 a14 14 0 0 1 14 14 v28 h-240 z" fill="#16a34a"/>
+    <text x="160" y="450" text-anchor="middle" class="head">SAP inventory</text>
+    <text x="60" y="485" class="body">7 one-time screenshots</text>
+    <text x="60" y="505" class="body">stock truth — 208 rows</text>
+    <text x="60" y="525" class="small">OCR → 206 unique games</text>
+  </g>
+
+  <!-- Server -->
+  <g filter="url(#shadow)">
+    <rect x="340" y="110" width="420" height="500" rx="16" class="box"/>
+    <path d="M340 126 a16 16 0 0 1 16 -16 h388 a16 16 0 0 1 16 16 v34 h-420 z" fill="#0070d1"/>
+    <text x="550" y="148" text-anchor="middle" class="head">GameDeck Server — Windows PC</text>
+
+    <rect x="365" y="175" width="370" height="80" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+    <text x="382" y="200" class="innerTitle">Scraper + SAP allowlist</text>
+    <text x="382" y="222" class="body">193 site IDs + 13 SAP-only extras</text>
+    <text x="382" y="242" class="small">sale price &lt;ins&gt; + regular-price fallback</text>
+
+    <rect x="365" y="275" width="175" height="70" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+    <text x="382" y="300" class="innerTitle">catalog.json</text>
+    <text x="382" y="322" class="small">206 games, v342</text>
+
+    <rect x="555" y="275" width="180" height="70" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+    <text x="572" y="300" class="innerTitle">images/ thumbs/</text>
+    <text x="572" y="322" class="small">206 covers + descs</text>
+
+    <rect x="365" y="375" width="370" height="70" rx="10" fill="#ecfdf5" stroke="#a7f3d0"/>
+    <text x="382" y="400" class="innerTitle">HTTP :8000  ·  UDP :4210</text>
+    <text x="382" y="422" class="small">catalog · /thumbs · /desc · /ping · discovery</text>
+
+    <rect x="365" y="475" width="370" height="70" rx="10" fill="#fff7ed" stroke="#fed7aa"/>
+    <text x="382" y="500" class="innerTitle">Windows firewall + startup</text>
+    <text x="382" y="522" class="small">fix_firewall.bat · install_startup.bat</text>
+  </g>
+
+  <!-- Kiosk -->
+  <g filter="url(#shadow)">
+    <rect x="820" y="110" width="420" height="500" rx="16" class="box"/>
+    <path d="M820 126 a16 16 0 0 1 16 -16 h388 a16 16 0 0 1 16 16 v34 h-420 z" fill="#0f172a"/>
+    <text x="1030" y="148" text-anchor="middle" class="head">ESP32-P4-C6 7" Kiosk</text>
+
+    <rect x="845" y="175" width="370" height="70" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+    <text x="862" y="200" class="innerTitle">C6 Wi-Fi — 2.4 GHz only</text>
+    <text x="862" y="222" class="small">POCO X3 NFC · BUG · Bug Holon · HOLON-2G</text>
+
+    <rect x="845" y="275" width="370" height="70" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+    <text x="862" y="300" class="innerTitle">LVGL 9.5 UI — 1024 × 600</text>
+    <text x="862" y="322" class="small">tabs · cards · modal · instant arrows</text>
+
+    <rect x="845" y="375" width="370" height="70" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+    <text x="862" y="400" class="innerTitle">SPIFFS 7 MB</text>
+    <text x="862" y="422" class="small">catalog + 206 × 96×96 RGB565 covers</text>
+
+    <rect x="845" y="475" width="370" height="70" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+    <text x="862" y="500" class="innerTitle">PSRAM 32 MB</text>
+    <text x="862" y="522" class="small">150 bundled descs + 56 online prefetch</text>
+  </g>
+
+  <!-- arrows -->
+  <line x1="280" y1="195" x2="338" y2="215" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="292" y="185" class="label">scrape</text>
+
+  <line x1="280" y1="475" x2="338" y2="500" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="288" y="465" class="label">OCR → allowlist</text>
+
+  <line x1="760" y1="410" x2="818" y2="410" stroke="#0070d1" stroke-width="2.5" marker-end="url(#arrowBlue)"/>
+  <text x="770" y="398" class="label">HTTP</text>
+
+  <line x1="818" y1="440" x2="760" y2="440" stroke="#64748b" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <text x="770" y="458" class="label">UDP</text>
+
+  <!-- bottom status -->
+  <rect x="40" y="590" width="1200" height="86" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="60" y="620" class="innerTitle">Current pilot status</text>
+  <text x="60" y="644" class="body">✅ Offline UI + 206 games + 206 covers verified on the board.   ⚠️ Live sync pending: the C6 does not see the 2.4 GHz AP (reason 201) — antenna/C6 firmware check in progress.</text>
+  <text x="60" y="664" class="small">Server currently on POCO X3 NFC at 10.185.48.228:8000 · catalog v342 · 206 in stock · kiosk still shows CACHE until Wi-Fi associates.</text>
+</svg>
