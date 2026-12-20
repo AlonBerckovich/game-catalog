@@ -118,7 +118,31 @@ LVGL's built-in Montserrat fonts do not include Hebrew glyphs. To keep memory us
 
 ---
 
-## Hardware & 3D-Printed Enclosure Gallery
+## 3D-Printed Enclosure & CAD Model
+
+Designed from scratch in **OpenSCAD** for the **VIEWE 7" ESP32-P4-C6** board and printed on a **Bambu Lab P1S** with **zero screws, zero glue, and zero supports**. The two enclosure halves press-fit with internal friction ribs, four printed alignment pins locate the PCB, and the 15° desk cradle holds the display by gravity while routing a right-angle USB-C power cable cleanly out the right side.
+
+<p align="center">
+  <img src="case/renders/model_views.png" alt="OpenSCAD 3D Enclosure Model — Front, Back Vents, and Screwless Exploded Assembly" width="96%" />
+</p>
+<p align="center">
+  <em>Parametric OpenSCAD 3D model: front desk stand (left), rear convection vents &amp; USB-C cutout (center), and screwless snap-fit exploded assembly (right).</em>
+</p>
+
+### Printable 3D Model Files (Interactive STL Viewer on GitHub)
+
+Click any `.stl` file below to inspect and rotate the 3D mesh directly in GitHub's built-in 3D viewer:
+
+| File | Part | Dimensions (mm) | Print Orientation & Estimate |
+| :--- | :--- | :---: | :--- |
+| **[`01_bezel.stl`](./case/01_bezel.stl)** | Front Bezel / Display Frame (`160×92 mm` window) | `205.0 × 129.5 × 8.5` | Front face down · `5 mm` brim · ~1.5 h / 70 g |
+| **[`02_back_cover.stl`](./case/02_back_cover.stl)** | Vented Back Shell + 4 PCB Alignment Pins | `210.6 × 135.1 × 25.0` | Back face down · no supports · ~3 h / 150 g |
+| **[`03_stand.stl`](./case/03_stand.stl)** | 15° Gravity Cradle Stand | `224.8 × 120.0 × 145.3` | Base down · no supports · ~8–10 h / 500–650 g |
+| **[`GameDeck_P4_Case.scad`](./case/GameDeck_P4_Case.scad)** | Full Parametric OpenSCAD Source | Editable | Custom board dimensions, tolerances &amp; `USB_SIDE` |
+
+> **Recommended Print Profile (Bambu Lab P1S):** PETG (or PLA) · `0.4 mm` nozzle · `0.2 mm` layer height · 3 walls · 15% gyroid infill · **No supports**. Full assembly &amp; tolerance notes are in [`case/README.md`](./case/README.md).
+
+### From 3D Model to Live In-Store Hardware
 
 <p align="center">
   <img src="docs/media/kiosk-enclosure-angle.jpg" alt="3/4 view with USB-C side exit" width="32%" />
@@ -126,12 +150,10 @@ LVGL's built-in Montserrat fonts do not include Hebrew glyphs. To keep memory us
   <img src="docs/media/kiosk-enclosure-back.jpg" alt="Rear ventilation slots" width="32%" />
 </p>
 <p align="center">
+  <img src="case/renders/usb_side_in_stand.png" alt="CAD detail of right-angle USB-C cutout in 15 degree stand" width="32%" />
   <img src="docs/media/kiosk-store-ps4.jpg" alt="In-store PS4 category" width="32%" />
   <img src="docs/media/kiosk-store-switch2.jpg" alt="In-store Nintendo Switch 2 category" width="32%" />
-  <img src="docs/media/case-exploded.png" alt="OpenSCAD exploded enclosure assembly" width="32%" />
 </p>
-
-All parametric OpenSCAD source files and ready-to-slice STL meshes (`01_bezel.stl`, `02_back_cover.stl`, `03_stand.stl`) are available in [`./case/`](./case/).
 
 ---
 
