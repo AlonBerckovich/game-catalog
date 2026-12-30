@@ -681,37 +681,10 @@ class BugScraper:
     )
 
     def parse_stock(self, html: str) -> str:
-        """'in' | 'out' | '?' using the site's delivery/online stock first,
-        then the configured Holon branch as a fallback."""
-        if not html:
-            return "?"
-        # Bug returns a short notice instead of the branch list for products that are
-        # not carried in physical stores (e.g. digital wallet codes).
-        if "חסר זמנית במלאי" in html or "אזל מהמלאי" in html:
-            return "out"
-        if "branch-label" not in html:
-            return "?"
-        delivery = re.search(
-            r"משלוחים\s*<span[^>]*data-inventory=['\"]?(?P<inv>[01])",
-            html, re.S)
-        delivery_inv = delivery.group("inv") if delivery else None
-        branch_inv = None
-        for m in self._BRANCH_RE.finditer(html):
-            if int(m.group("id")) == self.branch_id:
-                branch_inv = m.group("inv")
-                break
-        if branch_inv is None:
-            target = re.sub(r"\s+", " ", self.branch_name).strip()
-            for m in self._BRANCH_RE.finditer(html):
-                name = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group("name"))).strip()
-                if name == target or ("חולון" in name and "קניון" in name):
-                    branch_inv = m.group("inv")
-                    break
-        if delivery_inv == "1" or branch_inv == "1":
-            return "in"
-        if delivery_inv == "0" or branch_inv == "0":
-            return "out"
-        return "?"
+        """'in' | 'out' | '?' for the configured branch only. National delivery
+        stock does not count: the game is not on the branch's shelf."""
+        b40, _ = self.parse_branch_only_stock(html)
+        return {"1": "in", "0": "out"}.get(b40, "?")
 
     def parse_branch_only_stock(self, html: str) -> tuple[str, str]:
         """Strictly parse configured branch (Holon #40) stock and delivery stock.
@@ -724,7 +697,9 @@ class BugScraper:
         if "חסר זמנית במלאי" in html or "אזל מהמלאי" in html:
             return ("0", "0")
         if "branch-label" not in html:
-            return ("rate_limited" if len(html.strip()) < 250 else "?", "?")
+            # A short notice instead of the branch list is not throttling:
+            # treating it as such made the monitor retry one product forever.
+            return ("?", "?")
         delivery = re.search(
             r"משלוחים\s*<span[^>]*data-inventory=['\"]?(?P<inv>[01])",
             html, re.S)
@@ -741,6 +716,9 @@ class BugScraper:
                 if name == target or ("חולון" in name and "קניון" in name):
                     branch_inv = m.group("inv")
                     break
+        if (branch_inv == "?" and f"openBranchModal({self.branch_id})" not in html
+                and self.branch_name not in html):
+            branch_inv = "0"  # a full branch list without ours: not sold there
         return (branch_inv, delivery_inv)
 
     def fetch_branch_only_stock(self, product_id: int) -> tuple[str, str]:
@@ -754,8 +732,9 @@ class BugScraper:
                 return ("?", "?")
             return self.parse_branch_only_stock(resp.text)
         except Exception as exc:  # noqa: BLE001
+            # Being offline says nothing about this product: back off and retry.
             self.log("warning", f"  holon stock {product_id} failed: {exc}")
-            return ("?", "?")
+            return ("rate_limited", "?")
 
     def fetch_stock(self, product_id: int) -> str:
         if not product_id:
@@ -838,7 +817,7 @@ class BugScraper:
         if cfg_stock_source == "hybrid":
             stock_source = "hybrid"
             self.log("info", f"hybrid Holon+SAP mode: {len(games)} site candidates, {len(allow_ids)} SAP allowlist IDs")
-        elif allow_ids:
+        elif cfg_stock_source != "catalog" and allow_ids:
             before = len(games)
             games = [g for g in games if g["id"] in allow_ids]
             stock_source = "allowlist"
@@ -847,33 +826,32 @@ class BugScraper:
             stock_source = cfg_stock_source
         total = len(games)
         results: dict[int, str] = {}
-        if stock_source == "hybrid":
+        if stock_source in ("hybrid", "allowlist"):
+            # The SAP list is a snapshot and goes stale, so it never proves that a
+            # game is in stock. Only a branch check does.
             bcache = get_branch_stock_cache()
             presale_ids = {int(x) for x in (self.cfg.get("filters.presale_ids", []) or [])}
-            sap_in = sap_out = new_in = 0
+            n_in = n_out = n_presale = n_unchecked = 0
             for g in games:
                 pid = int(g["id"])
                 b40 = bcache.get_b40(pid)
-                if pid in allow_ids:
-                    if b40 == "0":
-                        results[pid] = "out"
-                        sap_out += 1
-                    else:
-                        results[pid] = "in"
-                        sap_in += 1
+                if g.get("presale") or pid in presale_ids:
+                    results[pid] = "out"
+                    n_presale += 1
+                elif b40 == "1":
+                    results[pid] = "in"
+                    n_in += 1
+                elif b40 == "0":
+                    results[pid] = "out"
+                    n_out += 1
                 else:
-                    if b40 == "1" and not g.get("presale") and pid not in presale_ids:
-                        results[pid] = "in"
-                        new_in += 1
-                    else:
-                        results[pid] = "out"
-            st = bcache.stats()
-            self.log("info", f"hybrid stock: SAP in={sap_in}, SAP sold-out={sap_out}, new Holon in={new_in} (cache checked={st['checked']})")
-        elif stock_source in ("catalog", "allowlist"):
-            # SAP/allowlist is the stock truth; sale/regular prices still come
-            # from the site.
+                    results[pid] = "?"
+                    n_unchecked += 1
+            self.log("info", f"branch stock: in={n_in}, out={n_out}, pre-order={n_presale}, "
+                             f"not checked yet={n_unchecked}")
+        elif stock_source == "catalog":
             results = {g["id"]: "in" for g in games}
-            self.log("info", f"stock source: {stock_source} (all listed games in stock)")
+            self.log("info", "stock source: catalog (all listed games in stock)")
         else:
             if self.on_progress:
                 self.on_progress(0, total, "checking Holon stock")
@@ -937,7 +915,11 @@ class BugScraper:
             )
 
         # SAP-only titles that are not present on the public site (no cover/desc).
+        # Their stock cannot be checked, so they are published only on request.
         extras = self.cfg.get("filters.sap_extras", []) or []
+        if extras and not self.cfg.get("filters.show_unverified_extras", False):
+            self.log("info", f"{len(extras)} SAP-only title(s) hidden: stock cannot be verified")
+            extras = []
         seen_ids = {g["id"] for g in out_games}
         for e in extras:
             try:
@@ -980,6 +962,7 @@ class BugScraper:
             "branch": self.branch_name,
             "branch_id": self.branch_id,
             "count": len(out_games),
+            "candidates": len(games),
             "in_stock": len(out_games),
             "unknown": 0,
             "games": out_games,
@@ -1773,9 +1756,13 @@ class SyncEngine(threading.Thread):
             if new_count == 0 and prev_count > 0:
                 raise RuntimeError("scrape returned 0 games (site timeout?) - keeping the previous catalog")
             min_ratio = float(self.cfg.get("filters.min_catalog_ratio", 0.8) or 0.8)
-            if prev_count >= 80 and new_count < int(prev_count * min_ratio):
+            # Compare what the site listed, not what is in stock: a big drop in
+            # stock can be real and must reach the kiosk.
+            prev_cand = int(self.store.snapshot().get("candidates", 0) or 0)
+            new_cand = int(catalog.get("candidates", 0))
+            if prev_cand >= 80 and new_cand < int(prev_cand * min_ratio):
                 raise RuntimeError(
-                    f"scrape returned {new_count}/{prev_count} games "
+                    f"scrape listed {new_cand}/{prev_cand} games "
                     f"(below {min_ratio:.0%}) - keeping the previous catalog")
             catalog = self.store.publish(catalog)
             self.failures = 0
@@ -1843,6 +1830,8 @@ def get_holon_candidates() -> list[dict]:
 
 
 class BranchStockCache:
+    MAX_MISSES = 3
+
     def __init__(self, path: Path = STOCK_CACHE_PATH):
         self.path = path
         self._lock = threading.Lock()
@@ -1888,6 +1877,23 @@ class BranchStockCache:
         if self._dirty >= 5 or changed:
             self.save()
         return changed
+
+    def set_miss(self, pid: int) -> bool:
+        """Records an unusable answer, so the monitor moves on to other products.
+        After MAX_MISSES in a row the old state no longer counts. Returns True if
+        that dropped an in-stock state."""
+        with self._lock:
+            e = dict(self._data.get(str(pid), {}))
+            e["misses"] = int(e.get("misses", 0)) + 1
+            e["ts"] = round(time.time(), 1)
+            dropped = e["misses"] >= self.MAX_MISSES and e.get("b40") == "1"
+            if e["misses"] >= self.MAX_MISSES:
+                e["b40"] = "?"
+            self._data[str(pid)] = e
+            self._dirty += 1
+        if self._dirty >= 5 or dropped:
+            self.save()
+        return dropped
 
     def save(self, force: bool = False) -> None:
         with self._lock:
@@ -1945,7 +1951,7 @@ class BranchStockMonitor(threading.Thread):
         self.log("info", f"holon live monitor started (1 check/{gap_sec:.1f}s, ttl={int(ttl_sec/60)}m)")
         while not self._stop_ev.is_set():
             mode = str(self.cfg.get("sync.stock_source", "hybrid") or "hybrid").lower()
-            if mode != "hybrid":
+            if mode not in ("hybrid", "allowlist"):
                 self._stop_ev.wait(30.0)
                 continue
 
@@ -1998,22 +2004,25 @@ class BranchStockMonitor(threading.Thread):
                 checks_since_publish += 1
                 in_allow = pid in allow_ids
                 # Trigger catalog change if:
-                # 1. SAP game became out-of-stock (b40 == '0') or returned to stock ('1' after '0')
-                # 2. Non-SAP non-presale game is confirmed in-stock at Holon (b40 == '1') or left stock
-                if changed:
-                    if in_allow and (b40 == "0" or prev == "0"):
-                        pending_changes += 1
-                        self.log("info", f"holon stock change (SAP): {title} ({pid}) -> b40={b40}")
-                    elif (not in_allow) and (b40 == "1" or prev == "1") and not target.get("presale"):
-                        pending_changes += 1
-                        self.log("info", f"holon stock change (NEW): {title} ({pid}) -> b40={b40}")
+                # a game was confirmed in stock at Holon, or left stock. SAP or not
+                # makes no difference; pre-orders are never published.
+                if changed and (b40 == "1" or prev == "1") and not target.get("presale"):
+                    pending_changes += 1
+                    self.log("info", f"holon stock change ({'SAP' if in_allow else 'NEW'}): "
+                                     f"{title} ({pid}) -> b40={b40}")
 
-                if pending_changes > 0 and checks_since_publish >= 12:
-                    cache.save(force=True)
-                    self.log("ok", f"holon live monitor: republishing catalog ({pending_changes} change(s))")
-                    pending_changes = 0
-                    checks_since_publish = 0
-                    self.engine.request_sync()
+            else:
+                self.log("warning", f"holon live monitor: no usable stock answer for {title} ({pid})")
+                checks_since_publish += 1
+                if cache.set_miss(pid) and not target.get("presale"):
+                    pending_changes += 1
+
+            if pending_changes > 0 and checks_since_publish >= 12:
+                cache.save(force=True)
+                self.log("ok", f"holon live monitor: republishing catalog ({pending_changes} change(s))")
+                pending_changes = 0
+                checks_since_publish = 0
+                self.engine.request_sync()
 
             self._stop_ev.wait(gap_sec)
 

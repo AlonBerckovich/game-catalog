@@ -157,6 +157,7 @@ int main(int argc, char **argv)
             g->price = DEMO[i].p;
             g->old_price = DEMO[i].old;
             g->sale_seen_ms = s_ms;
+            g->stock_checked_ms = 1;
             char p[300];
             snprintf(p, sizeof(p), "%s/%d.rgb565", argv[1], i);
             FILE *f = fopen(p, "rb");
@@ -211,6 +212,9 @@ int main(int argc, char **argv)
     tap(80, 32);
     tap(900, 200); run(600);          shot("14-details");
     tap(500, 480); run(600);          shot("15-details-similar");
+    for (int i = 0; i < 9; i++) { g_games[i].in_stock = false; }
+    run(600);                         shot("15b-sold-out-while-open");
+    for (int i = 0; i < 9; i++) { g_games[i].in_stock = true; }
     tap(90, 56);
     g_games[4].price = 45; g_ui_catalog_dirty = true; run(600);
     for (int i = 0; i < 6; i++) {           // some use, for the manager screen

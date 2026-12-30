@@ -145,7 +145,7 @@ static lv_obj_t *s_up, *s_down, *s_page_l, *s_pages_l, *s_track, *s_thumb;
 static lv_obj_t *s_popup;
 
 #define SIMILAR 5
-static lv_obj_t *s_detail, *s_desc_img, *s_desc_msg;
+static lv_obj_t *s_detail, *s_detail_stock, *s_desc_img, *s_desc_msg;
 static int32_t s_detail_id;
 static bake_t s_hero, s_sim[SIMILAR];
 static lv_image_dsc_t s_back_dsc;
@@ -1106,6 +1106,7 @@ static void close_details(void)
         s_detail = NULL;
     }
     s_detail_id = 0;
+    s_detail_stock = NULL;
     s_desc_img = NULL;
     s_desc_msg = NULL;
     s_desc_requested = false;
@@ -1173,6 +1174,31 @@ static void note_view(int32_t id)
     s_views[low].n = 1;
 }
 
+// Opening a game moves its branch check to the front of the queue, so the answer
+// can change while the page is open. Say so instead of keeping the old claim.
+static void update_detail_stock(void)
+{
+    static gd_game_t g;
+    char t[96];
+    if (!s_detail_stock || !get_game(s_detail_id, &g)) {
+        return;
+    }
+    unsigned ago = g.stock_checked_ms ? (unsigned)((gd_now_ms() - g.stock_checked_ms) / 60000) : 0;
+    if (!g.in_stock) {
+        snprintf(t, sizeof(t), "אזל כרגע מהמלאי בסניף חולון");
+    } else if (g.stock_checked_ms && ago < 2) {
+        snprintf(t, sizeof(t), "במלאי בסניף חולון, נבדק עכשיו");
+    } else if (ago >= 2 && ago < 120) {
+        snprintf(t, sizeof(t), "במלאי בסניף חולון, נבדק לפני %u דקות", ago);
+    } else {
+        snprintf(t, sizeof(t), "במלאי בסניף חולון");
+    }
+    if (strcmp(lv_label_get_text(s_detail_stock), t) != 0) {
+        lv_label_set_text(s_detail_stock, t);
+        lv_obj_set_style_text_color(s_detail_stock, lv_color_hex(g.in_stock ? C_GREEN : C_AMBER), 0);
+    }
+}
+
 static void open_details(int32_t id)
 {
     static gd_game_t g, o;
@@ -1215,7 +1241,8 @@ static void open_details(int32_t id)
     lv_obj_t *cl, *chip = mk_chip(s_detail, 0, 0, 32, &gd_font_20, &cl);
     set_chip(chip, cl, g.console);
     lv_obj_align(chip, LV_ALIGN_TOP_RIGHT, -(GD_W - hx + 30), 34);
-    mk_text(s_detail, 180, 36, hx - 30 - 180 - 110, 28, "במלאי בסניף חולון", &gd_font_20, C_GREEN, true);
+    s_detail_stock = mk_text(s_detail, 170, 36, hx - 30 - 170 - 104, 28, "", &gd_font_20, C_GREEN, true);
+    update_detail_stock();
     set_title(mk_text(s_detail, tx, 80, tw, 80, "", &gd_font_32, C_TEXT, false), g.title, &gd_font_32, tw);
 
     char p[24];
@@ -1279,6 +1306,7 @@ static void update_detail(void)
     if (!s_detail) {
         return;
     }
+    update_detail_stock();
     if (!s_desc_requested) {
         s_desc_requested = true;
         gd_net_request_desc(s_detail_id);

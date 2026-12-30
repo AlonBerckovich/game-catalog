@@ -27,8 +27,10 @@ Rather than deploying an expensive tablet, Windows mini-PC, or cloud subscriptio
 
 - **Zero-PC Autonomous Operation:** Connects directly to the store's 2.4 GHz Wi-Fi and talks straight to `https://www.bug.co.il` over TLS/HTTPS.
 - **Instant Cold-Boot & Offline Resilience:** Boots straight to the full 206-game catalog, 206 cover images (SPIFFS), and 206 Hebrew descriptions (Flash RLE blob) in ~14 seconds — even if Wi-Fi is temporarily offline.
-- **Live Pricing & Promotions:** Scrapes all 4 console categories (17+ paginated HTTPS pages) directly on the MCU every 60 minutes (and on-demand from the staff panel), updating sale prices and automatically reverting them when promotions end.
+- **Live Pricing & Promotions:** Scrapes all 4 console categories (17+ paginated HTTPS pages) directly on the MCU every 60 minutes (and on-demand from the manager screen), updating sale prices and automatically reverting them when promotions end.
 - **Live Store-Branch Stock Verification:** Politely checks `check-inventory` strictly for **Branch 40 (Holon Mall)** in the background (~13 req/min, respecting the site's 20 req/min rate limit with automatic 65 s backoff), hiding sold-out titles and restoring restocked ones live.
+- **New Games Join by Themselves:** The hourly price sync also adds games that are on bug.co.il but not in the bundled catalog, up to 512 titles. They appear once Branch 40 confirms them. They have no cover or Hebrew description yet, because the image CDN blocks automated downloads.
+- **Nothing Unconfirmed on Screen:** The bundled catalog is only a list of candidates. A game appears after Branch 40 confirms it, pre-orders stay hidden, and the last confirmed stock is saved to flash so a reboot starts from it. The very first boot fills up over ~15 minutes. Titles that are not on bug.co.il cannot be checked, so they stay hidden.
 - **Built-In Accessibility:** A header button enlarges covers, typography, and prices for visually impaired shoppers, with an automatic **2-minute inactivity reset** between customers.
 
 ---
@@ -45,8 +47,10 @@ Hebrew, right-to-left interface. These pictures come from the [UI simulator](fir
 
 - **Paging:** only the cards of the current page exist, so the catalog size does not affect the UI load. Use the side arrows or swipe.
 - **Finding a game:** search by name, filter by console, sale or budget, sort by price or name.
-- **Between customers:** after 2 minutes without touch, everything resets and the welcome screen opens.
-- **Staff panel:** hold the BUG logo for two seconds to see the network state and to sync now.
+- **Between customers:** after 2 minutes without touch, everything resets and the welcome screen opens, starting with the biggest discounts.
+- **Manager screen:** hold the BUG logo for two seconds to see the most viewed games, searches that found nothing, the network state and the sync button. The counters are anonymous and restart at power-on.
+
+![Manager screen](docs/media/ui-manager.png)
 
 ### Game Details Modal & Embedded RTL Hebrew Engine
 
