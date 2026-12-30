@@ -28,6 +28,14 @@ static int price_cmp(const void *a, const void *b)
     return (ga->id > gb->id) - (ga->id < gb->id);
 }
 
+volatile bool g_unverified;
+
+bool gd_game_shown(const gd_game_t *g)
+{
+    return gd_stock_visible(&g->stock) ||
+           (g_unverified && g->stock.state == GD_STOCK_UNKNOWN && !g->stock.presale);
+}
+
 static gd_game_t *alloc_games(void)
 {
     return (gd_game_t *)heap_caps_calloc(GD_MAX_GAMES, sizeof(gd_game_t),
@@ -272,6 +280,12 @@ bool gd_catalog_install(const char *json, size_t len)
         return false;
     }
 
+    cJSON *jv = cJSON_GetObjectItemCaseSensitive(root, "v");
+    uint32_t version = cJSON_IsNumber(jv) ? (uint32_t)cJSON_GetNumberValue(jv) : g_catalog_version;
+    // Free the thousands of JSON nodes before reading files: each flash read
+    // walks the whole heap, which made the first boot take over a minute.
+    cJSON_Delete(root);
+
     n = gd_store_load_found(games, n, GD_MAX_GAMES);
 
     // Display order: cheapest first, then title.
@@ -323,15 +337,12 @@ bool gd_catalog_install(const char *json, size_t len)
     int counts[GD_CONSOLE_COUNT] = {0};
     int in_stock = 0;
     for (int i = 0; i < n; i++) {
-        games[i].in_stock = gd_stock_visible(&games[i].stock);
+        games[i].in_stock = gd_game_shown(&games[i]);
         if (games[i].in_stock) {
             counts[games[i].console]++;
             in_stock++;
         }
     }
-
-    cJSON *jv = cJSON_GetObjectItemCaseSensitive(root, "v");
-    uint32_t version = cJSON_IsNumber(jv) ? (uint32_t)cJSON_GetNumberValue(jv) : g_catalog_version;
 
     if (g_data_mutex) {
         xSemaphoreTake(g_data_mutex, portMAX_DELAY);
@@ -352,7 +363,6 @@ bool gd_catalog_install(const char *json, size_t len)
         // the id set is stable and catalog churn is tiny.
         heap_caps_free(old);
     }
-    cJSON_Delete(root);
 
     g_ui_catalog_dirty = true;
     g_ui_covers_dirty = true;

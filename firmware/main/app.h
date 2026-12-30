@@ -48,7 +48,7 @@ typedef struct {
     int price;
     int old_price;               // regular price while on sale, 0 otherwise
     uint32_t sale_seen_ms;       // when the site last confirmed the sale
-    bool in_stock;               // shown on screen: gd_stock_visible(&stock)
+    bool in_stock;               // shown on screen: gd_game_shown()
     gd_stock_t stock;
     bool found;                  // added from the site, not from the bundled catalog
     bool on_site;                // listed in the latest price sync
@@ -83,6 +83,10 @@ extern char g_catalog_etag[96];
 extern gd_status_t g_status;
 extern SemaphoreHandle_t g_data_mutex;
 
+// The site refuses the kiosk, so nothing can be confirmed. Games that were never
+// checked are then listed too, and the UI says stock and prices are unverified.
+extern volatile bool g_unverified;
+
 extern volatile bool g_ui_catalog_dirty;
 extern volatile bool g_ui_covers_dirty;
 extern volatile bool g_ui_status_dirty;
@@ -109,6 +113,7 @@ bool gd_store_load_cover(int32_t id, uint8_t *buf, size_t bytes);
 bool gd_store_save_cover(int32_t id, const uint8_t *buf, size_t bytes);
 
 // catalog
+bool gd_game_shown(const gd_game_t *g);
 esp_err_t gd_catalog_load_cache(void);
 bool gd_catalog_install(const char *json, size_t len);
 void gd_catalog_free(void);

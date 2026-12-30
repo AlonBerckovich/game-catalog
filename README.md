@@ -31,6 +31,7 @@ Rather than deploying an expensive tablet, Windows mini-PC, or cloud subscriptio
 - **Live Store-Branch Stock Verification:** Politely checks `check-inventory` strictly for **Branch 40 (Holon Mall)** in the background (~13 req/min, respecting the site's 20 req/min rate limit with automatic 65 s backoff), hiding sold-out titles and restoring restocked ones live.
 - **New Games Join by Themselves:** The hourly price sync also adds games that are on bug.co.il but not in the bundled catalog, up to 512 titles. They appear once Branch 40 confirms them. They have no cover or Hebrew description yet, because the image CDN blocks automated downloads.
 - **Nothing Unconfirmed on Screen:** The bundled catalog is only a list of candidates. A game appears after Branch 40 confirms it, pre-orders stay hidden, and the last confirmed stock is saved to flash so a reboot starts from it. The very first boot fills up over ~15 minutes. Titles that are not on bug.co.il cannot be checked, so they stay hidden.
+- **Honest When the Site Refuses It:** bug.co.il may answer the kiosk with HTTP 403. The kiosk then retries only every 15 minutes, lists the saved catalog, and shows a clear notice that stock and prices are unverified. It identifies itself as `GameDeck-IoT`, so the site can allow it.
 - **Built-In Accessibility:** A header button enlarges covers, typography, and prices for visually impaired shoppers, with an automatic **2-minute inactivity reset** between customers.
 
 ---

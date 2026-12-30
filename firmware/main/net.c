@@ -1115,6 +1115,8 @@ static void recompute_counts_and_sort(bool do_sort)
     }
 }
 
+static int s_bug_status;    // HTTP status of the last request to the site
+
 static int bug_https_get(const char *url, char *buf, int buf_max, int timeout_ms)
 {
     if (!url || !buf || buf_max < 64) {
@@ -1126,7 +1128,7 @@ static int bug_https_get(const char *url, char *buf, int buf_max, int timeout_ms
         .buffer_size = 8192,
         .buffer_size_tx = 1024,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        .user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        .user_agent = "GameDeck-IoT/" GD_FW_VERSION,    // say who we are, so the site can allow us
         .keep_alive_enable = false,
     };
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
@@ -1136,6 +1138,7 @@ static int bug_https_get(const char *url, char *buf, int buf_max, int timeout_ms
     esp_http_client_set_header(h, "Accept-Encoding", "identity");
     esp_http_client_set_header(h, "Accept", "text/html,*/*");
     int status = http_status(h);
+    s_bug_status = status;
     int len = -1;
     if (status == 200) {
         int got = 0;
@@ -1269,7 +1272,7 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
             }
             if (pg && pg->stock.presale != presale) {
                 pg->stock.presale = presale;
-                pg->in_stock = gd_stock_visible(&pg->stock);
+                pg->in_stock = gd_game_shown(pg);
                 s_stock_dirty = true;
             }
             if (g_data_mutex) {
@@ -1374,13 +1377,48 @@ static void update_listing(void)
         }
         if (unlisted != g->stock.unlisted) {
             g->stock.unlisted = unlisted;
-            g->in_stock = gd_stock_visible(&g->stock);
+            g->in_stock = gd_game_shown(g);
             s_stock_dirty = true;
         }
     }
     if (g_data_mutex) {
         xSemaphoreGive(g_data_mutex);
     }
+}
+
+#define GD_BLOCKED_RETRY_MS  (15u * 60u * 1000u)    // the site said no: do not hammer it
+#define GD_CONFIRMED_ENOUGH  20
+
+// Turns the "unverified" list on when the site refuses us and the last good
+// sync is old, and off once the branch confirmed enough games to fill a page.
+static void set_unverified(bool on)
+{
+    if (g_unverified == on) {
+        return;
+    }
+    if (g_data_mutex) {
+        xSemaphoreTake(g_data_mutex, portMAX_DELAY);
+    }
+    g_unverified = on;
+    for (int i = 0; i < g_game_count; i++) {
+        g_games[i].in_stock = gd_game_shown(&g_games[i]);
+    }
+    if (g_data_mutex) {
+        xSemaphoreGive(g_data_mutex);
+    }
+    recompute_counts_and_sort(false);
+    g_ui_catalog_dirty = true;
+    g_ui_status_dirty = true;
+    ESP_LOGW(TAG, "stock and prices are %s", on ? "UNVERIFIED: the site refuses the kiosk" : "verified again");
+}
+
+static int confirmed_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < g_game_count; i++) {
+        n += gd_stock_visible(&g_games[i].stock);
+    }
+    return n;
 }
 
 static void do_direct_bug_sync(void)
@@ -1459,10 +1497,15 @@ static void do_direct_bug_sync(void)
         ESP_LOGI(TAG, "direct BUG sync LIVE: pages=%d matched=%d price_changes=%d in_stock=%d",
                  pages_ok, matched, changed, g_in_stock_count);
     } else {
-        s_sync_retry_at = gd_now_ms() + 60000;
+        bool blocked = pages_ok == 0 && s_bug_status == 403;
+        if (blocked && (!g_status.last_sync_ms || gd_now_ms() - g_status.last_sync_ms > 3u * 60u * 60u * 1000u)) {
+            set_unverified(true);
+        }
+        uint32_t wait = blocked ? GD_BLOCKED_RETRY_MS : 60000u;
+        s_sync_retry_at = gd_now_ms() + wait;
         g_ui_status_dirty = true;
-        ESP_LOGW(TAG, "direct BUG sync incomplete (pages=%d matched=%d); retry in 60s",
-                 pages_ok, matched);
+        ESP_LOGW(TAG, "direct BUG sync incomplete (pages=%d matched=%d, HTTP %d); retry in %us",
+                 pages_ok, matched, s_bug_status, (unsigned)(wait / 1000));
     }
 }
 
@@ -1555,6 +1598,13 @@ static void poll_direct_holon_stock(uint32_t now)
     char url[128];
     snprintf(url, sizeof(url), "https://www.bug.co.il/product/check-inventory?productId=%ld", (long)pid);
     int n = bug_https_get(url, s_inv_buf, GD_INV_BUF_SIZE, 12000);
+    if (s_bug_status == 403) {
+        // Refused, not throttled. It says nothing about this game, so its
+        // stock state must not change.
+        ESP_LOGW(TAG, "Holon #40 check-inventory refused (HTTP 403); next try in 15 min");
+        s_next_stock_ms = gd_now_ms() + GD_BLOCKED_RETRY_MS;
+        return;
+    }
     gd_inv_result_t r = gd_stock_parse_branch40(s_inv_buf, n);
     if (r == GD_INV_RATE_LIMITED && pid == s_stock_retry_pid && ++s_stock_retries >= 3) {
         r = GD_INV_UNKNOWN;     // one broken product must not block the rest
@@ -1593,7 +1643,7 @@ static void poll_direct_holon_stock(uint32_t now)
     if (g) {
         gd_stock_t before = g->stock;
         changed = gd_stock_apply(&g->stock, r);
-        visible = gd_stock_visible(&g->stock);
+        visible = gd_game_shown(g);
         g->in_stock = visible;
         g->stock_checked_ms = gd_now_ms() | 1u;   // never 0, which means "not checked"
         if (before.state != g->stock.state || before.misses != g->stock.misses) {
@@ -1602,6 +1652,9 @@ static void poll_direct_holon_stock(uint32_t now)
     }
     if (g_data_mutex) {
         xSemaphoreGive(g_data_mutex);
+    }
+    if (g_unverified && g_status.last_sync_ms && confirmed_count() >= GD_CONFIRMED_ENOUGH) {
+        set_unverified(false);
     }
     if (changed) {
         s_stock_ui_pending = true;

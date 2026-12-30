@@ -7,6 +7,7 @@
 #include "../../main/app.h"
 
 gd_game_t *g_games;
+volatile bool g_unverified;
 int g_game_count, g_console_counts[GD_CONSOLE_COUNT], g_in_stock_count;
 gd_status_t g_status;
 static int s_mutex;
@@ -236,6 +237,12 @@ int main(int argc, char **argv)
     g_game_count = 206;
     for (int i = 0; i < 206; i++) { g_games[i].in_stock = false; }
     g_ui_catalog_dirty = true; run(600); shot("22-checking-stock");
+    for (int i = 0; i < 206; i++) { g_games[i].in_stock = true; g_console_counts[g_games[i].console]++; }
+    g_in_stock_count = 206; g_unverified = true; g_status.last_sync_ms = 0;
+    g_ui_catalog_dirty = true; run(600);    shot("23-unverified");
+    tap(900, 200); run(600);                shot("24-unverified-details");
+    tap(90, 56); run(121000);               shot("25-unverified-welcome");
+    tap(90, 56); g_unverified = false;
     for (int i = 0; i < 3000; i++) {        // random taps must never crash or hang
         if (i == 50) { for (int k = 0; k < 206; k++) { g_games[k].in_stock = true; } g_game_count = g_in_stock_count = 206; g_ui_catalog_dirty = true; }
         s_tx = rand() % GD_W; s_ty = rand() % GD_H; s_down = true; run(40); s_down = false; run(300);
