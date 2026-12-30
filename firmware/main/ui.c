@@ -112,7 +112,9 @@ static char s_query[24];
 static bool s_search_open;      // search bar replaces the tabs
 static bool s_kb_open;          // keyboard covers the two lower rows
 static int s_page;
-static int32_t s_list[GD_MAX_GAMES];    // ids, so a background re-sort is harmless
+// Tables live in PSRAM: only ~116 KB of internal RAM exist until the scheduler
+// runs, and ESP-Hosted takes nearly all of it. A few KB of statics stop the boot.
+static int32_t *s_list;         // GD_MAX_GAMES ids, so a background re-sort is harmless
 static int s_list_n;
 
 // ---- baked cover -------------------------------------------------------------
@@ -128,7 +130,7 @@ typedef struct {
     bool has_cover;
 } slot_t;
 
-static slot_t s_slot[MAX_SLOTS];
+static slot_t *s_slot;          // MAX_SLOTS
 static uint16_t *s_card_px;     // shared by the cards of the current view
 static uint16_t *s_over_px;     // shared by details / welcome (never both)
 static uint16_t *s_back_px;     // four gradient rows, tiled behind the details
@@ -169,7 +171,8 @@ static uint32_t s_wel_at;
 #define TOP_N 5
 #define VIEWS_MAX 64
 #define MISS_MAX 5
-static struct { int32_t id; int n; } s_views[VIEWS_MAX];
+typedef struct { int32_t id; int n; } view_count_t;
+static view_count_t *s_views;   // VIEWS_MAX
 static struct { char q[24]; int n; } s_miss[MISS_MAX];
 static int s_visits, s_opened, s_searches;
 static lv_obj_t *s_staff, *s_staff_l, *s_stat_l[4], *s_top_l[TOP_N], *s_top_bar[TOP_N], *s_top_n[TOP_N], *s_miss_l[MISS_MAX];
@@ -561,7 +564,7 @@ static void build_slots(void)
 {
     const layout_t *L = &LAYOUTS[s_view];
     lv_obj_clean(s_grid);
-    memset(s_slot, 0, sizeof(s_slot));
+    memset(s_slot, 0, MAX_SLOTS * sizeof(slot_t));
     for (int i = 0; i < L->cols * L->rows; i++) {
         slot_t *s = &s_slot[i];
         // RTL: the first card is the top-right one
@@ -1853,6 +1856,13 @@ static void build_keyboard(void)
 void gd_ui_init(void)
 {
     ESP_LOGI(TAG, "ui: start");
+    s_list = (int32_t *)heap_caps_calloc(GD_MAX_GAMES, sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_slot = (slot_t *)heap_caps_calloc(MAX_SLOTS, sizeof(slot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_views = (view_count_t *)heap_caps_calloc(VIEWS_MAX, sizeof(view_count_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_list || !s_slot || !s_views) {
+        ESP_LOGE(TAG, "no PSRAM for the UI tables");
+        return;
+    }
     s_card_px = (uint16_t *)heap_caps_malloc(CARD_POOL_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_over_px = (uint16_t *)heap_caps_malloc(OVER_POOL_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_desc_a8 = (uint8_t *)heap_caps_malloc(DESC_W * DESC_H + GD_DESC_W * GD_DESC_H,

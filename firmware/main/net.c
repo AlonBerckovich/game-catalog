@@ -128,7 +128,7 @@ static bool desc_blob_check(void)
     return false;
 }
 
-static int32_t s_blob_ids[512];
+static int32_t *s_blob_ids;     // 512 ids in PSRAM; internal RAM is scarce at boot
 static uint32_t s_blob_id_count;
 static bool s_blob_ids_loaded;
 
@@ -136,6 +136,12 @@ static bool desc_blob_has(int32_t id)
 {
     if (!desc_blob_check()) {
         return false;
+    }
+    if (!s_blob_ids) {
+        s_blob_ids = (int32_t *)heap_caps_calloc(512, sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_blob_ids) {
+            return false;
+        }
     }
     if (!s_blob_ids_loaded) {
         const esp_partition_t *part = desc_partition();
@@ -1771,7 +1777,9 @@ static void net_task(void *arg)
 
 void gd_net_start(void)
 {
-    xTaskCreatePinnedToCore(net_task, "gd_net", 20480, NULL, 4, NULL, 1);
+    if (xTaskCreatePinnedToCore(net_task, "gd_net", 20480, NULL, 4, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "no internal RAM for the network task");
+    }
 }
 
 void gd_net_request_sync(void)

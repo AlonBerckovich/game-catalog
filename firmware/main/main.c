@@ -80,8 +80,10 @@ void app_main(void)
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(30000));
-        ESP_LOGI(TAG, "alive heap=%u psram=%u games=%d",
+        ESP_LOGI(TAG, "alive heap=%u internal=%u (min %u) psram=%u games=%d",
                  (unsigned)esp_get_free_heap_size(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                  g_game_count);
     }
