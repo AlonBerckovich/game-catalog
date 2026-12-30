@@ -272,6 +272,8 @@ bool gd_catalog_install(const char *json, size_t len)
         return false;
     }
 
+    n = gd_store_load_found(games, n, GD_MAX_GAMES);
+
     // Display order: cheapest first, then title.
     qsort(games, (size_t)n, sizeof(gd_game_t), price_cmp);
 
@@ -353,6 +355,24 @@ bool gd_catalog_install(const char *json, size_t len)
     ESP_LOGI(TAG, "catalog v%u: %d games, %d confirmed in stock (PS5 %d, PS4 %d, NS %d, NS2 %d, Xbox %d), covers %d, descs %d",
              (unsigned)version, n, in_stock, counts[0], counts[1], counts[2], counts[3], counts[4], covers, descs);
     return true;
+}
+
+gd_game_t *gd_catalog_add_found(int32_t id, const char *title, gd_console_t con, int price)
+{
+    if (!g_games || g_game_count >= GD_MAX_GAMES) {
+        return NULL;
+    }
+    gd_game_t *g = &g_games[g_game_count];
+    memset(g, 0, sizeof(*g));
+    g->id = id;
+    clean_title(g->title, title, con);
+    g->console = con;
+    g->price = price;
+    g->found = true;
+    g->on_site = true;
+    g_game_count++;
+    g_status.covers_total = g_game_count;
+    return g;
 }
 
 esp_err_t gd_catalog_load_cache(void)

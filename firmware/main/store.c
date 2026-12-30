@@ -18,6 +18,9 @@ static bool s_mounted;
 #define ETAG_PATH    "/spiffs/catalog.etag"
 #define STOCK_PATH   "/spiffs/stock.bin"
 #define STOCK_TMP    "/spiffs/stock.tmp"
+#define FOUND_PATH   "/spiffs/found.bin"
+#define FOUND_TMP    "/spiffs/found.tmp"
+#define FOUND_MAGIC  0x31464447u   // "GDF1"
 #define STOCK_MAGIC  0x31534447u   // "GDS1"
 
 typedef struct {
@@ -27,6 +30,13 @@ typedef struct {
     uint8_t presale;
     uint8_t reserved;
 } stock_rec_t;
+
+typedef struct {
+    int32_t id;
+    int32_t price;
+    int32_t console;
+    char title[GD_TITLE_LEN];
+} found_rec_t;
 
 esp_err_t gd_store_init(void)
 {
@@ -208,6 +218,72 @@ void gd_store_load_stock(gd_game_t *games, int n)
         }
     }
     fclose(f);
+}
+
+// Games found on the site since the catalog was bundled. One that left the site
+// and is not in stock is dropped here, so the list cannot grow forever.
+esp_err_t gd_store_save_found(const gd_game_t *games, int n)
+{
+    FILE *f = fopen(FOUND_TMP, "wb");
+    if (!f) {
+        return ESP_FAIL;
+    }
+    uint32_t magic = FOUND_MAGIC;
+    bool ok = fwrite(&magic, sizeof(magic), 1, f) == 1;
+    for (int i = 0; ok && i < n; i++) {
+        const gd_game_t *g = &games[i];
+        if (!g->found || (!g->on_site && !g->in_stock)) {
+            continue;
+        }
+        found_rec_t r = {.id = g->id, .price = g->price, .console = g->console};
+        memcpy(r.title, g->title, sizeof(r.title));
+        ok = fwrite(&r, sizeof(r), 1, f) == 1;
+    }
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        remove(FOUND_TMP);
+        return ESP_FAIL;
+    }
+    remove(FOUND_PATH);
+    if (rename(FOUND_TMP, FOUND_PATH) != 0) {
+        remove(FOUND_TMP);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+// Appends the saved games to games[0..n) and returns the new count.
+int gd_store_load_found(gd_game_t *games, int n, int max)
+{
+    FILE *f = fopen(FOUND_PATH, "rb");
+    if (!f) {
+        return n;
+    }
+    uint32_t magic = 0;
+    if (fread(&magic, sizeof(magic), 1, f) == 1 && magic == FOUND_MAGIC) {
+        found_rec_t r;
+        while (n < max && fread(&r, sizeof(r), 1, f) == 1) {
+            bool known = r.id <= 0 || r.console < 0 || r.console >= GD_CONSOLE_COUNT;
+            for (int i = 0; !known && i < n; i++) {
+                known = games[i].id == r.id;
+            }
+            if (known) {
+                continue;
+            }
+            gd_game_t *g = &games[n++];
+            memset(g, 0, sizeof(*g));
+            g->id = r.id;
+            g->price = r.price;
+            g->console = (gd_console_t)r.console;
+            memcpy(g->title, r.title, sizeof(g->title));
+            g->title[sizeof(g->title) - 1] = 0;
+            g->found = true;
+        }
+    }
+    fclose(f);
+    return n;
 }
 
 static void cover_path(int32_t id, char *out, size_t n)

@@ -25,6 +25,7 @@
 
 #include "cJSON.h"
 #include "app.h"
+#include "site.h"
 
 static const char *TAG = "gd-net";
 
@@ -1065,6 +1066,8 @@ static void prefetch_desc(void)
 // -----------------------------------------------------------------------------
 
 static bool s_stock_dirty;
+static bool s_found_dirty;
+static volatile int32_t s_stock_first;   // game a customer just opened
 
 static int direct_price_cmp(const void *a, const void *b)
 {
@@ -1205,6 +1208,32 @@ static int parse_bug_max_page(const char *html)
     return max_p;
 }
 
+// A game that is on the site but not in the catalog joins it hidden, and is
+// shown once the regular Branch 40 check confirms it. Caller holds the mutex.
+static void add_site_game(int32_t pid, const char *start, const char *end, int price, bool presale)
+{
+    static const gd_console_t MAP[] = {
+        [GD_SITE_PS5] = GD_CONSOLE_PS5,
+        [GD_SITE_PS4] = GD_CONSOLE_PS4,
+        [GD_SITE_SWITCH] = GD_CONSOLE_SWITCH,
+        [GD_SITE_SWITCH2] = GD_CONSOLE_SWITCH2,
+        [GD_SITE_XBOX] = GD_CONSOLE_XBOX,
+    };
+    static char title[GD_TITLE_LEN];
+    gd_site_console_t con = gd_site_parse_game(start, end, title, sizeof(title));
+    if (con == GD_SITE_NONE) {
+        return;
+    }
+    gd_game_t *g = gd_catalog_add_found(pid, title, MAP[con], price);
+    if (!g) {
+        ESP_LOGW(TAG, "catalog full (%d), skipping '%s'", g_game_count, title);
+        return;
+    }
+    g->stock.presale = presale;
+    s_found_dirty = true;
+    ESP_LOGI(TAG, "new on site: %ld '%s' (%s)", (long)pid, g->title, gd_console_name(g->console));
+}
+
 static void parse_bug_category_prices(const char *html, int len, int *matched_out, int *changed_out)
 {
     const char *end = html + len;
@@ -1229,6 +1258,9 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
                 xSemaphoreTake(g_data_mutex, portMAX_DELAY);
             }
             gd_game_t *pg = find_game(pid);
+            if (pg) {
+                pg->on_site = true;
+            }
             if (pg && pg->stock.presale != presale) {
                 pg->stock.presale = presale;
                 pg->in_stock = gd_stock_visible(&pg->stock);
@@ -1268,8 +1300,11 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
                                     ESP_LOGI(TAG, "live price %ld '%s': %d -> %d ILS",
                                              (long)pid, g->title, g->price, price);
                                     g->price = price;
+                                    s_found_dirty |= g->found;
                                     (*changed_out)++;
                                 }
+                            } else if (price <= GD_SITE_MAX_PRICE) {
+                                add_site_game(pid, m, block_end, price, presale);
                             }
                             if (g_data_mutex) {
                                 xSemaphoreGive(g_data_mutex);
@@ -1297,14 +1332,19 @@ static void do_direct_bug_sync(void)
     g_status.syncing = true;
     g_ui_status_dirty = true;
     ESP_LOGI(TAG, "direct BUG.co.il live price sync starting...");
+    for (int i = 0; i < g_game_count; i++) {
+        g_games[i].on_site = false;
+    }
 
     int pages_ok = 0;
+    int pages_failed = 0;
     int matched = 0;
     int changed = 0;
 
     for (size_t c = 0; c < sizeof(CATS) / sizeof(CATS[0]); c++) {
         int n = bug_https_get(CATS[c], s_catalog_buf, GD_HTML_BUF_SIZE, 20000);
         if (n <= 0) {
+            pages_failed++;
             continue;
         }
         pages_ok++;
@@ -1324,6 +1364,8 @@ static void do_direct_bug_sync(void)
             if (pn > 0) {
                 pages_ok++;
                 parse_bug_category_prices(s_catalog_buf, pn, &matched, &changed);
+            } else {
+                pages_failed++;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(150));
@@ -1332,6 +1374,12 @@ static void do_direct_bug_sync(void)
     g_status.syncing = false;
     if (pages_ok > 0 && matched >= 20) {
         recompute_counts_and_sort(true);
+        // After a partial sync, "not on the site" only means "not read", so
+        // saving then would drop games by mistake.
+        if (s_found_dirty && pages_failed == 0 &&
+            gd_store_save_found(g_games, g_game_count) == ESP_OK) {
+            s_found_dirty = false;
+        }
         g_status.server_online = true;
         g_status.last_sync_ms = gd_now_ms();
         s_sync_retry_at = 0;
@@ -1359,6 +1407,8 @@ static uint32_t s_stock_ui_ms;
 
 #define GD_STOCK_GAP_MS      4500u                  // ~13 req/min, under BUG's 20/min
 #define GD_STOCK_RECHECK_MS  (45u * 60u * 1000u)
+#define GD_STOCK_RECHECK_OUT_MS (90u * 60u * 1000u) // sold out changes rarely
+#define GD_STOCK_FIRST_MS    (60u * 1000u)
 #define GD_STOCK_UI_MS       (60u * 1000u)
 #define GD_STOCK_SAVE_MS     (5u * 60u * 1000u)     // limits flash writes
 
@@ -1406,17 +1456,22 @@ static void poll_direct_holon_stock(uint32_t now)
     if (g_data_mutex) {
         xSemaphoreTake(g_data_mutex, portMAX_DELAY);
     }
+    int32_t first = s_stock_first;
+    s_stock_first = 0;
     for (int i = 0; i < g_game_count; i++) {
         const gd_game_t *g = &g_games[i];
         if (g->id <= 0) {
             continue;   // not on the site, so its stock can never be confirmed
         }
         uint32_t age = g->stock_checked_ms ? now - g->stock_checked_ms : UINT32_MAX;
-        if (age >= GD_STOCK_RECHECK_MS && age > oldest) {
+        // A customer is looking at this game right now: check it next.
+        bool now_open = g->id == first && age >= GD_STOCK_FIRST_MS;
+        uint32_t due = g->stock.state == GD_STOCK_OUT ? GD_STOCK_RECHECK_OUT_MS : GD_STOCK_RECHECK_MS;
+        if (now_open || (age >= due && age > oldest)) {
             oldest = age;
             pid = g->id;
             snprintf(title, sizeof(title), "%.60s", g->title);
-            if (age == UINT32_MAX) {
+            if (now_open || (age == UINT32_MAX && first <= 0)) {
                 break;
             }
         }
@@ -1675,6 +1730,7 @@ void gd_net_request_sync(void)
 
 void gd_net_request_desc(int32_t id)
 {
+    s_stock_first = id;
     g_desc_ready_id = -1;
     g_desc_failed_id = -1;
     s_desc_req = id;

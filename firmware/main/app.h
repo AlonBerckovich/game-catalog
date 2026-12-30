@@ -13,7 +13,7 @@
 #define GD_W 1024
 #define GD_H 600
 
-#define GD_MAX_GAMES 400
+#define GD_MAX_GAMES 512
 #define GD_TITLE_LEN 140
 #define GD_SKU_LEN 48
 
@@ -48,6 +48,8 @@ typedef struct {
     int price;
     bool in_stock;               // shown on screen: gd_stock_visible(&stock)
     gd_stock_t stock;
+    bool found;                  // added from the site, not from the bundled catalog
+    bool on_site;                // listed in the latest price sync
     uint32_t stock_checked_ms;   // last branch check since boot, 0 = none
     uint8_t *cover_data;
     lv_image_dsc_t cover;
@@ -99,6 +101,8 @@ esp_err_t gd_store_load_etag(void);
 esp_err_t gd_store_save_etag(const char *etag);
 esp_err_t gd_store_save_stock(const gd_game_t *games, int n);
 void gd_store_load_stock(gd_game_t *games, int n);
+esp_err_t gd_store_save_found(const gd_game_t *games, int n);
+int gd_store_load_found(gd_game_t *games, int n, int max);
 bool gd_store_load_cover(int32_t id, uint8_t *buf, size_t bytes);
 bool gd_store_save_cover(int32_t id, const uint8_t *buf, size_t bytes);
 
@@ -106,6 +110,8 @@ bool gd_store_save_cover(int32_t id, const uint8_t *buf, size_t bytes);
 esp_err_t gd_catalog_load_cache(void);
 bool gd_catalog_install(const char *json, size_t len);
 void gd_catalog_free(void);
+// Adds a game found on the site. The caller holds g_data_mutex. Returns NULL when full.
+gd_game_t *gd_catalog_add_found(int32_t id, const char *title, gd_console_t con, int price);
 
 // network
 void gd_net_start(void);
