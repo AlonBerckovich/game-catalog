@@ -27,30 +27,34 @@ Rather than deploying an expensive tablet, Windows mini-PC, or cloud subscriptio
 
 - **Zero-PC Autonomous Operation:** Connects directly to the store's 2.4 GHz Wi-Fi and talks straight to `https://www.bug.co.il` over TLS/HTTPS.
 - **Instant Cold-Boot & Offline Resilience:** Boots straight to the full 206-game catalog, 206 cover images (SPIFFS), and 206 Hebrew descriptions (Flash RLE blob) in ~14 seconds — even if Wi-Fi is temporarily offline.
-- **Live Pricing & Promotions:** Scrapes all 4 console categories (17+ paginated HTTPS pages) directly on the MCU every 60 minutes (and on-demand via **Sync Now**), updating sale prices and automatically reverting them when promotions end.
+- **Live Pricing & Promotions:** Scrapes all 4 console categories (17+ paginated HTTPS pages) directly on the MCU every 60 minutes (and on-demand from the manager screen), updating sale prices and automatically reverting them when promotions end.
 - **Live Store-Branch Stock Verification:** Politely checks `check-inventory` strictly for **Branch 40 (Holon Mall)** in the background (~13 req/min, respecting the site's 20 req/min rate limit with automatic 65 s backoff), hiding sold-out titles and restoring restocked ones live.
 - **New Games Join by Themselves:** The hourly price sync also adds games that are on bug.co.il but not in the bundled catalog, up to 512 titles. They appear once Branch 40 confirms them. They have no cover or Hebrew description yet, because the image CDN blocks automated downloads.
 - **Nothing Unconfirmed on Screen:** The bundled catalog is only a list of candidates. A game appears after Branch 40 confirms it, pre-orders stay hidden, and the last confirmed stock is saved to flash so a reboot starts from it. The very first boot fills up over ~15 minutes. Titles that are not on bug.co.il cannot be checked, so they stay hidden.
-- **Built-In Accessibility (`3x3` / `2x3` / `2x2`):** Dedicated header toggle enlarges covers, typography, and prices for visually impaired shoppers, with an automatic **2-minute inactivity reset** back to `3x3` between customers.
+- **Built-In Accessibility:** A header button enlarges covers, typography, and prices for visually impaired shoppers, with an automatic **2-minute inactivity reset** between customers.
 
 ---
 
-## Live UI & Accessibility Modes (Direct 1024×600 Framebuffer Captures)
+## Live UI & Accessibility Modes (1024×600)
 
-Captured directly from the ESP32-P4 framebuffer via the built-in `:8080/screen.bmp` diagnostic endpoint:
+Hebrew, right-to-left interface. These pictures come from the [UI simulator](firmware/tools/ui-sim/), which runs the real `ui.c` on a PC; sale prices and descriptions in them are demo data. On the device, `:8080/screen.bmp` returns the live screen.
 
-| Default View — `3x3` (9 games/page) | Medium View — `2x3` (6 larger cards) | Accessibility View — `2x2` (4 extra-large cards) |
+| Default view (9 games) | Larger view (6 games) | Largest view (4 games) |
 | :---: | :---: | :---: |
-| ![3x3 Mode](docs/media/ui-3x3.png) | ![2x3 Mode](docs/media/ui-2x3.png) | ![2x2 Mode](docs/media/ui-2x2.png) |
-| `96×96` covers · `16px` title · `22px` price | `128×128` covers · `20px` title · `28px` price | `168×168` covers · `24px` title · `32px` price |
+| ![Default view](docs/media/ui-3x3.png) | ![Larger view](docs/media/ui-2x3.png) | ![Largest view](docs/media/ui-2x2.png) |
+| **Game details** | **Search** | **Welcome screen** |
+| ![Game details](docs/media/ui-details.png) | ![Search](docs/media/ui-search.png) | ![Welcome screen](docs/media/ui-welcome.png) |
 
-- **One-Tap Cycling:** Tapping the blue `3x3` button centered in the header cycles `3x3` → `2x3` → `2x2` → `3x3`.
-- **Smart Page Scrolling:** The blue `^` / `v` side arrows dynamically adjust their scroll step to match the active row height (3 rows in `3x3`, 2 rows in `2x3`/`2x2`).
-- **Auto-Reset Between Customers:** LVGL's hardware touch inactivity timer (`lv_display_get_inactive_time`) automatically returns the kiosk to `3x3` after 2 minutes without touch input.
+- **Paging:** only the cards of the current page exist, so the catalog size does not affect the UI load. Use the side arrows or swipe.
+- **Finding a game:** search by name, filter by console, sale or budget, sort by price or name.
+- **Between customers:** after 2 minutes without touch, everything resets and the welcome screen opens, starting with the biggest discounts.
+- **Manager screen:** hold the BUG logo for two seconds to see the most viewed games, searches that found nothing, the network state and the sync button. The counters are anonymous and restart at power-on.
+
+![Manager screen](docs/media/ui-manager.png)
 
 ### Game Details Modal & Embedded RTL Hebrew Engine
 
-LVGL's built-in Montserrat fonts do not include Hebrew glyphs. To keep memory usage low and rendering instantaneous on the MCU, all **206 Hebrew game descriptions** are pre-rendered into `440×72` RGB565 bitmaps, RLE-compressed into a single `4.59 MB` binary blob (`descs.bin`), and stored in the unused upper region of the 8 MB `factory` flash partition (`0x210000`). When a customer taps any game card, the firmware streams and decompresses the exact Hebrew bitmap in milliseconds:
+The interface uses a Heebo subset with Hebrew letters (`firmware/main/fonts`). The long descriptions are bitmaps: to keep memory usage low and rendering instantaneous on the MCU, all **206 Hebrew game descriptions** are pre-rendered into `440×72` RGB565 bitmaps, RLE-compressed into a single `4.59 MB` binary blob (`descs.bin`), and stored in the unused upper region of the 8 MB `factory` flash partition (`0x210000`). When a customer taps any game card, the firmware streams and decompresses the exact Hebrew bitmap in milliseconds:
 
 <p align="center">
   <img src="docs/media/dev-hebrew-modal.jpg" alt="Game details modal with crisp RTL Hebrew description" width="48%" />
@@ -165,7 +169,7 @@ Click any `.stl` file below to inspect and rotate the 3D mesh directly in GitHub
 ├── firmware/                  # Standalone ESP32-P4 ESP-IDF 5.4.2 firmware (C)
 │   ├── main/
 │   │   ├── main.c             # Boot sequence, PSRAM init, display & LVGL bring-up
-│   │   ├── ui.c               # LVGL 9.5 UI, 3x3/2x3/2x2 view modes, modal, 2-min idle reset
+│   │   ├── ui.c               # LVGL 9.5 UI: paging, filters, search, details, welcome screen
 │   │   ├── net.c              # C6 Wi-Fi scan/connect, direct BUG.co.il HTTPS sync & Branch 40 poller
 │   │   ├── catalog.c          # JSON catalog parser, sorting, 80% corruption guard
 │   │   ├── store.c            # SPIFFS catalog & 96x96 cover persistence

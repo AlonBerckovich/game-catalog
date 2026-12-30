@@ -1,16 +1,34 @@
-﻿#include <stdio.h>
+// GameDeck kiosk UI (LVGL 9.5, 1024x600, Hebrew RTL).
+//
+// Load on the ESP32-P4 is kept low by design:
+//   - Only the cards of the current page exist (9 at most), and paging re-fills
+//     them. The catalog size does not affect the number of LVGL objects.
+//   - Covers are scaled, faded and corner-masked ONCE into RGB565 buffers when a
+//     page is filled, so drawing a frame is a plain blit: no image transforms,
+//     no opacity layers, no shadows.
+//   - A new page fills one card per frame, which spreads the work and reads as a
+//     soft cascade. Nothing else animates; the welcome screen steps every 4 s.
+#include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
+#include <ctype.h>
 
 #include "esp_log.h"
 #include "esp_heap_caps.h"
-#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "lvgl.h"
 #include "bsp/esp-bsp.h"
 
 #include "app.h"
+
+LV_FONT_DECLARE(gd_font_14);
+LV_FONT_DECLARE(gd_font_16);
+LV_FONT_DECLARE(gd_font_20);
+LV_FONT_DECLARE(gd_font_24);
+LV_FONT_DECLARE(gd_font_32);
+LV_FONT_DECLARE(gd_font_48);
 
 volatile bool g_ui_catalog_dirty;
 volatile bool g_ui_covers_dirty;
@@ -18,84 +36,212 @@ volatile bool g_ui_status_dirty;
 
 static const char *TAG = "gd-ui";
 
-#define C_BG        0x0B0F14
-#define C_PANEL     0x0E141B
-#define C_CARD      0x151C25
-#define C_CARD2     0x1B2530
-#define C_LINE      0x243244
-#define C_TEXT      0xF1F5F9
-#define C_MUTED     0x94A3B8
+#define C_BG        0x080B10
+#define C_HEAD      0x0D131B
+#define C_CARD      0x141B25
+#define C_CTRL      0x1A2431
+#define C_LINE      0x2B3A4D
+#define C_TEXT      0xF8FAFC
+#define C_MUTED     0x9FB0C3
 #define C_RED       0xE60012
+#define C_BLUE      0x0070D1
 #define C_GREEN     0x22C55E
-#define C_AMBER     0xF59E0B
+#define C_AMBER     0xFBBF24
+#define C_INK       0x1A1203
 
-#define HEADER_H 62
-#define TABS_Y   62
-#define TABS_H   54
-#define GRID_Y   116
-#define GRID_H   460
-#define GRID_W   976
-#define FOOTER_Y 576
+// FontAwesome glyphs bundled in gd_font_16/20/24
+#define I_SEARCH    "\xEF\x80\x82"
+#define I_CLOSE     "\xEF\x80\x8D"
+#define I_ZOOM      "\xEF\x80\x8E"
+#define I_SYNC      "\xEF\x80\xA1"
+#define I_TAG       "\xEF\x80\xAB"
+#define I_UP        "\xEF\x81\xB7"
+#define I_DOWN      "\xEF\x81\xB8"
+#define I_SORT      "\xEF\x83\x9C"
+#define I_BKSP      "\xEF\x95\x9A"
+#define SHEKEL      "\xE2\x82\xAA"
 
-static lv_obj_t *s_grid;
-static lv_obj_t *s_tabs;
-static lv_obj_t *s_tab_btn[6];
-static lv_obj_t *s_tab_lbl[6];
-static lv_obj_t *s_live_pill;
-static lv_obj_t *s_live_dot;
-static lv_obj_t *s_live_lbl;
-static lv_obj_t *s_view_btn;
-static lv_obj_t *s_view_lbl;
-static lv_obj_t *s_ip_lbl;
-static lv_obj_t *s_sync_lbl;
-static lv_obj_t *s_foot_left;
-static lv_obj_t *s_foot_right;
-static lv_obj_t *s_empty;
-static lv_obj_t *s_up_btn;
-static lv_obj_t *s_down_btn;
-static lv_obj_t *s_modal;
-static lv_obj_t *s_modal_cover;
-static lv_obj_t *s_modal_desc;
-static lv_obj_t *s_modal_desc_msg;
-static lv_obj_t *s_portal;
-static lv_obj_t *s_portal_note;
-static int s_filter = -1;
-typedef enum {
-    VIEW_3X3 = 0,
-    VIEW_2X3 = 1,
-    VIEW_2X2 = 2,
-    VIEW_MODE_COUNT
-} view_mode_t;
-static view_mode_t s_view_mode = VIEW_3X3;
-static const char *VIEW_LABELS[VIEW_MODE_COUNT] = {"3x3", "2x3", "2x2"};
-#define VIEW_IDLE_RESET_MS 120000u
-static int s_modal_game = -1;
-static bool s_desc_requested;
-static bool s_desc_shown;
-static bool s_portal_shown;
-static bool s_last_portal_state;
+#define HEAD_H      64
+#define BAR_Y       70
+#define BAR_H       48
+#define GRID_X      78
+#define GRID_Y      126
+#define GRID_W      930
+#define GRID_H      466
+#define GRID_GAP    12
+#define KB_Y        288
+#define MAX_SLOTS   9
+#define MAX_COVER   280
+#define IDLE_RESET_MS   120000u
+#define WELCOME_STEP_MS 4000u
+// Prices sync every 60 minutes. A discount the site has not confirmed for two
+// rounds is no longer shown as one.
+#define SALE_FRESH_MS   (130u * 60u * 1000u)
+
+typedef enum { VIEW_3X3 = 0, VIEW_2X3, VIEW_2X2, VIEW_MODE_COUNT } view_mode_t;
 
 typedef struct {
+    int cols, rows, w, h, cover;
+} layout_t;
+
+static const layout_t LAYOUTS[VIEW_MODE_COUNT] = {
+    {3, 3, 302, 147, 147},
+    {3, 2, 302, 227, 150},
+    {2, 2, 459, 227, 227},
+};
+
+enum { TAB_SALE = -2, TAB_ALL = -1 };
+#define TAB_COUNT (2 + GD_CONSOLE_COUNT)
+
+typedef enum { SORT_CHEAP = 0, SORT_EXPENSIVE, SORT_NAME, SORT_COUNT } sort_t;
+static const char *SORT_NAMES[SORT_COUNT] = {"מהזול ליקר", "מהיקר לזול", "לפי שם"};
+
+#define BUDGET_COUNT 5
+static const char *BUDGET_NAMES[BUDGET_COUNT] = {
+    "כל המחירים", "עד " SHEKEL "50", SHEKEL "50 עד " SHEKEL "100",
+    SHEKEL "100 עד " SHEKEL "200", "מעל " SHEKEL "200"};
+static const int BUDGET_MIN[BUDGET_COUNT] = {0, 1, 51, 101, 201};
+static const int BUDGET_MAX[BUDGET_COUNT] = {0, 50, 100, 200, 1000000};
+
+// ---- state -------------------------------------------------------------------
+static view_mode_t s_view = VIEW_3X3;
+static int s_tab = TAB_ALL;
+static sort_t s_sort = SORT_CHEAP;
+static int s_budget;
+static char s_query[24];
+static bool s_search_open;      // search bar replaces the tabs
+static bool s_kb_open;          // keyboard covers the two lower rows
+static int s_page;
+static int32_t s_list[GD_MAX_GAMES];    // ids, so a background re-sort is harmless
+static int s_list_n;
+
+// ---- baked cover -------------------------------------------------------------
+typedef struct {
     lv_obj_t *img;
-    int game;
-    bool shown;
-} card_ref_t;
+    lv_image_dsc_t dsc;
+} bake_t;
 
-static card_ref_t s_cards[GD_MAX_GAMES];
-static int s_card_count;
-static lv_image_dsc_t s_ph;
-static uint16_t *s_ph_data;
+typedef struct {
+    lv_obj_t *card, *title, *price, *old, *chip, *chip_l, *off, *off_l, *ph;
+    bake_t art;
+    int32_t id;
+    bool has_cover;
+} slot_t;
+
+static slot_t s_slot[MAX_SLOTS];
+static uint16_t *s_card_px;     // shared by the cards of the current view
+static uint16_t *s_over_px;     // shared by details / welcome (never both)
+static uint16_t *s_back_px;     // four gradient rows, tiled behind the details
+#define CARD_POOL_PX (459 * 227 * 4)    // the largest of the three layouts
+#define OVER_POOL_PX (240 * 240 + 2 * 180 * 180 + 2 * 130 * 130)
+
+// ---- widgets -----------------------------------------------------------------
+static lv_obj_t *s_scr, *s_grid, *s_tabs, *s_searchbar, *s_query_l, *s_result_l;
+static lv_obj_t *s_kb, *s_empty, *s_empty_l, *s_empty_btn;
+static lv_obj_t *s_tab_btn[TAB_COUNT], *s_tab_l[TAB_COUNT];
+static lv_obj_t *s_dot, *s_fresh_l;
+static lv_obj_t *s_budget_btn, *s_budget_l, *s_sort_btn, *s_sort_l, *s_zoom_l, *s_search_btn;
+static lv_obj_t *s_up, *s_down, *s_page_l, *s_pages_l, *s_track, *s_thumb;
+static lv_obj_t *s_popup;
+
+#define SIMILAR 5
+static lv_obj_t *s_detail, *s_detail_stock, *s_desc_img, *s_desc_msg;
+static int32_t s_detail_id;
+static bake_t s_hero, s_sim[SIMILAR];
+static lv_image_dsc_t s_back_dsc;
+static bool s_hero_cover, s_desc_requested, s_desc_shown;
+#define DESC_W 616
+#define DESC_H 101
 static lv_image_dsc_t s_desc_dsc;
+static uint8_t *s_desc_a8;
 
-static lv_obj_t *mk_obj(lv_obj_t *parent)
+#define WELCOME_N 5
+#define WELCOME_POOL 12
+static const int WEL_SIZE[WELCOME_N] = {130, 180, 240, 180, 130};
+static const int WEL_LIGHT[WELCOME_N] = {110, 180, 256, 180, 110};
+static lv_obj_t *s_welcome, *s_wel_back, *s_wel_title, *s_wel_price, *s_wel_old, *s_wel_off, *s_wel_off_l, *s_wel_count;
+static bake_t s_wel[WELCOME_N];
+static int32_t s_wel_pool[WELCOME_POOL], s_wel_id[WELCOME_N];
+static int s_wel_n, s_wel_first;
+static uint32_t s_wel_at;
+
+// Anonymous counters since power-on, for the manager screen. RAM only.
+#define TOP_N 5
+#define VIEWS_MAX 64
+#define MISS_MAX 5
+static struct { int32_t id; int n; } s_views[VIEWS_MAX];
+static struct { char q[24]; int n; } s_miss[MISS_MAX];
+static int s_visits, s_opened, s_searches;
+static lv_obj_t *s_staff, *s_staff_l, *s_stat_l[4], *s_top_l[TOP_N], *s_top_bar[TOP_N], *s_top_n[TOP_N], *s_miss_l[MISS_MAX];
+
+static lv_obj_t *s_portal, *s_portal_note;
+static bool s_portal_shown, s_last_portal_state;
+
+static void open_details(int32_t id);
+static void close_details(void);
+static void apply_filters(bool keep_page);
+static void fill_page(void);
+
+// ---- small helpers -----------------------------------------------------------
+static void data_lock(void)
+{
+    if (g_data_mutex) {
+        xSemaphoreTake(g_data_mutex, portMAX_DELAY);
+    }
+}
+
+static void data_unlock(void)
+{
+    if (g_data_mutex) {
+        xSemaphoreGive(g_data_mutex);
+    }
+}
+
+// Copy one game out under the lock: the network task may sort or replace the
+// catalog at any time. The cover pixels are carried over between catalogs.
+static bool get_game(int32_t id, gd_game_t *out)
+{
+    bool found = false;
+    data_lock();
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        if (g_games[i].id == id) {
+            *out = g_games[i];
+            found = true;
+            break;
+        }
+    }
+    data_unlock();
+    return found;
+}
+
+static bool on_sale(const gd_game_t *g)
+{
+    return g->price > 0 && g->old_price > g->price && gd_now_ms() - g->sale_seen_ms < SALE_FRESH_MS;
+}
+
+static lv_obj_t *mk_obj(lv_obj_t *parent, int x, int y, int w, int h)
 {
     lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_all(o, 0, 0);
-    lv_obj_set_style_border_width(o, 0, 0);
-    lv_obj_set_style_radius(o, 0, 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
     return o;
+}
+
+static void fill(lv_obj_t *o, uint32_t color, int radius)
+{
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+}
+
+static void border(lv_obj_t *o, uint32_t color, int w)
+{
+    lv_obj_set_style_border_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_border_width(o, w, 0);
+    lv_obj_set_style_border_opa(o, LV_OPA_COVER, 0);
 }
 
 static lv_obj_t *mk_label(lv_obj_t *parent, const char *text, const lv_font_t *font, uint32_t color)
@@ -107,716 +253,1400 @@ static lv_obj_t *mk_label(lv_obj_t *parent, const char *text, const lv_font_t *f
     return l;
 }
 
-static lv_obj_t *mk_pill(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color,
-                         const char *text, const lv_font_t *font)
+// Right-aligned text box. Hebrew lines use rtl = true; game titles are Latin.
+static lv_obj_t *mk_text(lv_obj_t *parent, int x, int y, int w, int h, const char *text,
+                         const lv_font_t *font, uint32_t color, bool rtl)
 {
-    lv_obj_t *p = mk_obj(parent);
-    lv_obj_set_pos(p, x, y);
-    lv_obj_set_size(p, w, h);
-    lv_obj_set_style_bg_color(p, lv_color_hex(color), 0);
-    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(p, h / 2, 0);
-    lv_obj_t *l = mk_label(p, text, font, C_TEXT);
-    lv_obj_align(l, LV_ALIGN_CENTER, 0, 0);
-    return p;
+    lv_obj_t *l = mk_label(parent, text, font, color);
+    lv_obj_set_pos(l, x, y);
+    lv_obj_set_size(l, w, h);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_base_dir(l, rtl ? LV_BASE_DIR_RTL : LV_BASE_DIR_LTR, 0);
+    return l;
+}
+
+static lv_obj_t *mk_btn(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color, int radius,
+                        const char *text, const lv_font_t *font, lv_event_cb_t cb, void *arg,
+                        lv_obj_t **label_out)
+{
+    lv_obj_t *b = mk_obj(parent, x, y, w, h);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    fill(b, color, radius);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x004C91), LV_STATE_PRESSED);
+    lv_obj_t *l = mk_label(b, text, font, C_TEXT);
+    lv_obj_set_style_base_dir(l, LV_BASE_DIR_RTL, 0);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, arg);
+    if (label_out) {
+        *label_out = l;
+    }
+    return b;
+}
+
+static void show(lv_obj_t *o, bool on)
+{
+    if (o) {
+        lv_obj_set_flag(o, LV_OBJ_FLAG_HIDDEN, !on);
+    }
+}
+
+// Skip no-op updates: setting a label always invalidates it.
+static void set_text(lv_obj_t *l, const char *t)
+{
+    if (l && strcmp(lv_label_get_text(l), t) != 0) {
+        lv_label_set_text(l, t);
+    }
 }
 
 static void fmt_price(int price, char *out, size_t n)
 {
     if (price <= 0) {
-        snprintf(out, n, "- ILS");
-        return;
-    }
-    char raw[16];
-    snprintf(raw, sizeof(raw), "%d", price);
-    int len = (int)strlen(raw);
-    char rev[24];
-    int o = 0, digits = 0;
-    for (int i = len - 1; i >= 0; i--) {
-        rev[o++] = raw[i];
-        if (++digits % 3 == 0 && i > 0) {
-            rev[o++] = ',';
-        }
-    }
-    int j = 0;
-    for (int i = o - 1; i >= 0; i--) {
-        out[j++] = rev[i];
-    }
-    out[j] = 0;
-    snprintf(out + j, n - j, " ILS");
-}
-
-static uint32_t tab_color(int i)
-{
-    switch (i) {
-        case 1:  return 0x0070D1;   // PS5 - blue
-        case 2:  return 0x4FC3F7;   // PS4 - light blue
-        case 3:  return 0xE60012;   // Switch - red
-        case 4:  return 0xA31F34;   // Switch 2 - burgundy
-        case 5:  return 0x16A34A;   // Xbox - green
-        default: return C_RED;      // ALL - BUG red
-    }
-}
-
-static void style_tab(int i, bool selected)
-{
-    if (!s_tab_btn[i]) {
-        return;
-    }
-    uint32_t color = tab_color(i);
-    if (selected) {
-        lv_obj_set_style_bg_color(s_tab_btn[i], lv_color_hex(color), 0);
-        lv_obj_set_style_border_color(s_tab_btn[i], lv_color_hex(color), 0);
-        // PS4 light blue needs dark text; the rest use white.
-        lv_obj_set_style_text_color(s_tab_lbl[i],
-            lv_color_hex(i == 2 ? 0x0B1118 : 0xFFFFFF), 0);
+        snprintf(out, n, "-");
+    } else if (price >= 1000) {
+        snprintf(out, n, SHEKEL "%d,%03d", price / 1000, price % 1000);
     } else {
-        lv_obj_set_style_bg_color(s_tab_btn[i], lv_color_hex(C_CARD), 0);
-        lv_obj_set_style_border_color(s_tab_btn[i], lv_color_hex(color), 0);
-        lv_obj_set_style_text_color(s_tab_lbl[i], lv_color_hex(color), 0);
+        snprintf(out, n, SHEKEL "%d", price);
     }
 }
 
-static void update_tabs(void)
+// Break a Latin title at spaces only. LVGL's own wrapping also breaks after dots
+// ("K.T. / J.L") and counts the space at the line end, which shifts right-aligned
+// lines. A title that needs more lines than the box has still ends in dots.
+static void set_title(lv_obj_t *l, const char *title, const lv_font_t *font, int width)
 {
-    static const char *names[6] = {"ALL", "PS5", "PS4", "Switch", "Switch 2", "Xbox"};
-    int counts[6] = {g_in_stock_count, g_console_counts[0], g_console_counts[1],
-                     g_console_counts[2], g_console_counts[3], g_console_counts[4]};
-    for (int i = 0; i < 6; i++) {
-        lv_label_set_text_fmt(s_tab_lbl[i], "%s  %d", names[i], counts[i]);
-        style_tab(i, (i == 0 && s_filter < 0) || (i > 0 && s_filter == i - 1));
-    }
-}
-
-static void open_details(int idx);
-
-static void card_click(lv_event_t *e)
-{
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    open_details(idx);
-}
-
-static void make_card(int idx)
-{
-    gd_game_t *g = &g_games[idx];
-    int cols = (s_view_mode == VIEW_2X2) ? 2 : 3;
-    int card_w = (s_view_mode == VIEW_2X2) ? 472 : 312;
-    int card_h = (s_view_mode == VIEW_3X3) ? 138 : 214;
-    int step_x = (s_view_mode == VIEW_2X2) ? 484 : 322;
-    int step_y = (s_view_mode == VIEW_3X3) ? 148 : 224;
-
-    lv_obj_t *card = lv_obj_create(s_grid);
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(card, card_w, card_h);
-    lv_obj_set_style_bg_color(card, lv_color_hex(C_CARD), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, (s_view_mode == VIEW_2X2) ? 14 : 12, 0);
-    lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(C_LINE), 0);
-    lv_obj_set_style_pad_all(card, 0, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(C_CARD2), LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(card, lv_color_hex(C_RED), LV_STATE_PRESSED);
-    int slot = s_card_count;
-    lv_obj_set_pos(card, (slot % cols) * step_x, (slot / cols) * step_y);
-    lv_obj_add_event_cb(card, card_click, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-
-    lv_obj_t *accent = mk_obj(card);
-    lv_obj_set_pos(accent, 0, (s_view_mode == VIEW_3X3) ? 12 : 14);
-    lv_obj_set_size(accent, (s_view_mode == VIEW_2X2) ? 6 : ((s_view_mode == VIEW_2X3) ? 5 : 4),
-                    (s_view_mode == VIEW_3X3) ? 114 : 186);
-    lv_obj_set_style_bg_color(accent, lv_color_hex(gd_console_color(g->console)), 0);
-    lv_obj_set_style_bg_opa(accent, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(accent, 2, 0);
-
-    int cov_sz = (s_view_mode == VIEW_2X2) ? 168 : ((s_view_mode == VIEW_2X3) ? 128 : GD_COVER_SIZE);
-    uint32_t cov_scale = (s_view_mode == VIEW_2X2) ? 448 : ((s_view_mode == VIEW_2X3) ? 341 : 256);
-    int cov_x = (s_view_mode == VIEW_2X2) ? 16 : 12;
-    int cov_y = (s_view_mode == VIEW_2X2) ? 23 : ((s_view_mode == VIEW_2X3) ? 12 : 21);
-
-    lv_obj_t *box = mk_obj(card);
-    lv_obj_set_pos(box, cov_x, cov_y);
-    lv_obj_set_size(box, cov_sz, cov_sz);
-    lv_obj_set_style_bg_color(box, lv_color_hex(0x0F172A), 0);
-    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(box, (s_view_mode == VIEW_2X2) ? 14 : 12, 0);
-    lv_obj_set_style_clip_corner(box, true, 0);
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
-
-    lv_obj_t *img = lv_image_create(box);
-    lv_obj_set_size(img, cov_sz, cov_sz);
-    lv_obj_center(img);
-    lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CENTER);
-    lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE);
-    bool shown = false;
-    if (g->cover_loaded) {
-        lv_image_set_src(img, &g->cover);
-        shown = true;
-    } else {
-        lv_image_set_src(img, &s_ph);
-    }
-    if (cov_scale != 256) {
-        lv_image_set_scale(img, cov_scale);
-        lv_image_set_antialias(img, true);
-    }
-
-    char price[32];
-    fmt_price(g->price, price, sizeof(price));
-
-    if (s_view_mode == VIEW_3X3) {
-        lv_obj_t *title = mk_label(card, g->title, &lv_font_montserrat_16, C_TEXT);
-        lv_obj_set_pos(title, 120, 8);
-        lv_obj_set_size(title, 180, 40);
-        lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_style_text_line_space(title, -1, 0);
-
-        int chip_w = 56;
-        if (g->console == GD_CONSOLE_SWITCH) chip_w = 74;
-        else if (g->console == GD_CONSOLE_SWITCH2) chip_w = 88;
-        else if (g->console == GD_CONSOLE_PS5 || g->console == GD_CONSOLE_PS4) chip_w = 54;
-        else if (g->console == GD_CONSOLE_XBOX) chip_w = 60;
-        lv_obj_t *chip = mk_obj(card);
-        lv_obj_set_size(chip, chip_w, 20);
-        lv_obj_set_pos(chip, 120, 52);
-        lv_obj_set_style_pad_left(chip, 8, 0);
-        lv_obj_set_style_pad_right(chip, 8, 0);
-        lv_obj_set_style_radius(chip, 10, 0);
-        lv_obj_set_style_bg_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-        lv_obj_set_style_bg_opa(chip, LV_OPA_20, 0);
-        lv_obj_set_style_border_width(chip, 1, 0);
-        lv_obj_set_style_border_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-        lv_obj_set_style_border_opa(chip, LV_OPA_60, 0);
-        lv_obj_remove_flag(chip, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *cl = mk_label(chip, gd_console_name(g->console), &lv_font_montserrat_12, C_TEXT);
-        lv_obj_align(cl, LV_ALIGN_CENTER, 0, 0);
-
-        lv_obj_t *pl = mk_label(card, price, &lv_font_montserrat_22, C_TEXT);
-        lv_obj_set_pos(pl, 120, 71);
-        lv_obj_set_size(pl, 180, 30);
-
-        lv_obj_t *stock = mk_obj(card);
-        lv_obj_set_pos(stock, 120, 106);
-        lv_obj_set_size(stock, 86, 22);
-        lv_obj_set_style_radius(stock, 11, 0);
-        lv_obj_set_style_bg_color(stock, lv_color_hex(C_GREEN), 0);
-        lv_obj_set_style_bg_opa(stock, LV_OPA_20, 0);
-        lv_obj_set_style_border_width(stock, 1, 0);
-        lv_obj_set_style_border_color(stock, lv_color_hex(C_GREEN), 0);
-        lv_obj_set_style_border_opa(stock, LV_OPA_60, 0);
-        lv_obj_remove_flag(stock, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *sl = mk_label(stock, "IN STOCK", &lv_font_montserrat_12, C_GREEN);
-        lv_obj_align(sl, LV_ALIGN_CENTER, 0, 0);
-    } else if (s_view_mode == VIEW_2X3) {
-        int chip_w = 64;
-        if (g->console == GD_CONSOLE_SWITCH) chip_w = 84;
-        else if (g->console == GD_CONSOLE_SWITCH2) chip_w = 102;
-        else if (g->console == GD_CONSOLE_PS5 || g->console == GD_CONSOLE_PS4) chip_w = 62;
-        else if (g->console == GD_CONSOLE_XBOX) chip_w = 70;
-        lv_obj_t *chip = mk_obj(card);
-        lv_obj_set_size(chip, chip_w, 24);
-        lv_obj_set_pos(chip, 150, 14);
-        lv_obj_set_style_pad_left(chip, 8, 0);
-        lv_obj_set_style_pad_right(chip, 8, 0);
-        lv_obj_set_style_radius(chip, 12, 0);
-        lv_obj_set_style_bg_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-        lv_obj_set_style_bg_opa(chip, LV_OPA_20, 0);
-        lv_obj_set_style_border_width(chip, 1, 0);
-        lv_obj_set_style_border_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-        lv_obj_set_style_border_opa(chip, LV_OPA_60, 0);
-        lv_obj_remove_flag(chip, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *cl = mk_label(chip, gd_console_name(g->console), &lv_font_montserrat_14, C_TEXT);
-        lv_obj_align(cl, LV_ALIGN_CENTER, 0, 0);
-
-        lv_obj_t *pl = mk_label(card, price, &lv_font_montserrat_28, C_TEXT);
-        lv_obj_set_pos(pl, 150, 50);
-        lv_obj_set_size(pl, 152, 36);
-
-        lv_obj_t *stock = mk_obj(card);
-        lv_obj_set_pos(stock, 150, 100);
-        lv_obj_set_size(stock, 106, 28);
-        lv_obj_set_style_radius(stock, 14, 0);
-        lv_obj_set_style_bg_color(stock, lv_color_hex(C_GREEN), 0);
-        lv_obj_set_style_bg_opa(stock, LV_OPA_20, 0);
-        lv_obj_set_style_border_width(stock, 1, 0);
-        lv_obj_set_style_border_color(stock, lv_color_hex(C_GREEN), 0);
-        lv_obj_set_style_border_opa(stock, LV_OPA_60, 0);
-        lv_obj_remove_flag(stock, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *sl = mk_label(stock, "IN STOCK", &lv_font_montserrat_14, C_GREEN);
-        lv_obj_align(sl, LV_ALIGN_CENTER, 0, 0);
-
-        lv_obj_t *title = mk_label(card, g->title, &lv_font_montserrat_20, C_TEXT);
-        lv_obj_set_pos(title, 14, 148);
-        lv_obj_set_size(title, 286, 56);
-        lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_style_text_line_space(title, 1, 0);
-    } else {
-        // VIEW_2X2: maximum accessibility layout (2 rows x 2 cols, 472x214 cards)
-        lv_obj_t *title = mk_label(card, g->title, &lv_font_montserrat_24, C_TEXT);
-        lv_obj_set_pos(title, 200, 14);
-        lv_obj_set_size(title, 258, 62);
-        lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_style_text_line_space(title, 0, 0);
-
-        int chip_w = 72;
-        if (g->console == GD_CONSOLE_SWITCH) chip_w = 96;
-        else if (g->console == GD_CONSOLE_SWITCH2) chip_w = 114;
-        else if (g->console == GD_CONSOLE_PS5 || g->console == GD_CONSOLE_PS4) chip_w = 70;
-        else if (g->console == GD_CONSOLE_XBOX) chip_w = 80;
-        lv_obj_t *chip = mk_obj(card);
-        lv_obj_set_size(chip, chip_w, 28);
-        lv_obj_set_pos(chip, 200, 82);
-        lv_obj_set_style_pad_left(chip, 10, 0);
-        lv_obj_set_style_pad_right(chip, 10, 0);
-        lv_obj_set_style_radius(chip, 14, 0);
-        lv_obj_set_style_bg_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-        lv_obj_set_style_bg_opa(chip, LV_OPA_20, 0);
-        lv_obj_set_style_border_width(chip, 1, 0);
-        lv_obj_set_style_border_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-        lv_obj_set_style_border_opa(chip, LV_OPA_60, 0);
-        lv_obj_remove_flag(chip, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *cl = mk_label(chip, gd_console_name(g->console), &lv_font_montserrat_16, C_TEXT);
-        lv_obj_align(cl, LV_ALIGN_CENTER, 0, 0);
-
-        lv_obj_t *pl = mk_label(card, price, &lv_font_montserrat_32, C_TEXT);
-        lv_obj_set_pos(pl, 200, 116);
-        lv_obj_set_size(pl, 258, 40);
-
-        lv_obj_t *stock = mk_obj(card);
-        lv_obj_set_pos(stock, 200, 166);
-        lv_obj_set_size(stock, 122, 32);
-        lv_obj_set_style_radius(stock, 16, 0);
-        lv_obj_set_style_bg_color(stock, lv_color_hex(C_GREEN), 0);
-        lv_obj_set_style_bg_opa(stock, LV_OPA_20, 0);
-        lv_obj_set_style_border_width(stock, 1, 0);
-        lv_obj_set_style_border_color(stock, lv_color_hex(C_GREEN), 0);
-        lv_obj_set_style_border_opa(stock, LV_OPA_60, 0);
-        lv_obj_remove_flag(stock, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *sl = mk_label(stock, "IN STOCK", &lv_font_montserrat_16, C_GREEN);
-        lv_obj_align(sl, LV_ALIGN_CENTER, 0, 0);
-    }
-
-    if (s_card_count < GD_MAX_GAMES) {
-        s_cards[s_card_count].img = img;
-        s_cards[s_card_count].game = idx;
-        s_cards[s_card_count].shown = shown;
-        s_card_count++;
-    }
-}
-
-static int s_build_game;
-static int s_build_shown;
-static bool s_building;
-
-static void build_cards_chunk(int max_cards)
-{
-    if (!s_building || !g_games) {
-        return;
-    }
-    int built = 0;
-    while (s_build_game < g_game_count && built < max_cards) {
-        int i = s_build_game++;
-        if (!g_games[i].in_stock) {
+    char out[GD_TITLE_LEN + 1];
+    snprintf(out, sizeof(out), "%s", title);
+    char *line = out, *space = NULL;
+    int lines = 1, max = lv_obj_get_style_height(l, 0) / lv_font_get_line_height(font);
+    for (char *p = out; ; p++) {
+        if (*p && *p != ' ') {
             continue;
         }
-        if (s_filter >= 0 && (int)g_games[i].console != s_filter) {
-            continue;
+        char keep = *p;
+        *p = 0;
+        lv_point_t sz;
+        lv_text_get_size(&sz, line, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        *p = keep;
+        if (sz.x > width && space && lines < max) {
+            *space = '\n';
+            line = space + 1;
+            lines++;
         }
-        make_card(i);
-        s_build_shown++;
-        built++;
+        if (!keep) {
+            break;
+        }
+        space = p;
     }
-    if (s_build_game >= g_game_count) {
-        s_building = false;
-        if (s_build_shown == 0) {
-            lv_obj_remove_flag(s_empty, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text(s_empty, g_game_count ? "No games in this category" : "Waiting for the catalog...");
-        } else {
-            lv_obj_add_flag(s_empty, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(l, out);
+}
+
+// ---- cover baking ------------------------------------------------------------
+static inline int r5(uint16_t c) { return c >> 11; }
+static inline int g6(uint16_t c) { return (c >> 5) & 0x3F; }
+static inline int b5(uint16_t c) { return c & 0x1F; }
+
+typedef struct {
+    int r, g, b;
+} rgb_t;
+
+static inline rgb_t rgb_of(uint32_t c)
+{
+    return (rgb_t){(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF};
+}
+
+static inline rgb_t rgb_of565(uint16_t c)
+{
+    return (rgb_t){r5(c) * 255 / 31, g6(c) * 255 / 63, b5(c) * 255 / 31};
+}
+
+// a = 0..256: weight of fg
+static inline rgb_t mix(rgb_t fg, rgb_t bg, int a)
+{
+    return (rgb_t){(fg.r * a + bg.r * (256 - a)) >> 8, (fg.g * a + bg.g * (256 - a)) >> 8,
+                   (fg.b * a + bg.b * (256 - a)) >> 8};
+}
+
+// Ordered dithering hides the RGB565 steps that dark gradients show otherwise.
+static inline uint16_t dither565(rgb_t c, int x, int y)
+{
+    static const uint8_t bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    int d = bayer[(y & 3) * 4 + (x & 3)];
+    int r = LV_MIN(255, c.r + d / 2) >> 3, g = LV_MIN(255, c.g + d / 4) >> 2, b = LV_MIN(255, c.b + d / 2) >> 3;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+// Dark ambient colour of a cover: average weighted by saturation.
+static uint32_t cover_tint(const gd_game_t *g)
+{
+    uint32_t c = gd_console_color(g->console);
+    int r = (c >> 16) & 0xFF, gr = (c >> 8) & 0xFF, b = c & 0xFF;
+    if (g->cover_loaded && g->cover_data) {
+        const uint16_t *px = (const uint16_t *)g->cover_data;
+        int64_t sr = 0, sg = 0, sb = 0, sw = 0;
+        for (int i = 0; i < GD_COVER_SIZE * GD_COVER_SIZE; i += 5) {
+            int pr = r5(px[i]) * 8, pg = g6(px[i]) * 4, pb = b5(px[i]) * 8;
+            int hi = LV_MAX3(pr, pg, pb), lo = LV_MIN3(pr, pg, pb);
+            int w = (hi - lo) * (hi - lo) / 64 + 1;
+            sr += pr * w;
+            sg += pg * w;
+            sb += pb * w;
+            sw += w;
         }
-        lv_obj_update_layout(s_grid);
+        r = (int)(sr / sw);
+        gr = (int)(sg / sw);
+        b = (int)(sb / sw);
+    }
+    int hi = LV_MAX3(r, gr, b);
+    if (hi < 1) {
+        hi = 1;
+    }
+    r = r * 92 / hi;
+    gr = gr * 92 / hi;
+    b = b * 92 / hi;
+    return ((uint32_t)r << 16) | ((uint32_t)gr << 8) | (uint32_t)b;
+}
+
+static int corner_cover(int dx, int dy, int rad)
+{
+    // dx,dy: distance in px from the arc centre towards the corner; 0..256
+    int d2 = dx * dx + dy * dy;
+    if (d2 <= (rad - 1) * (rad - 1)) {
+        return 256;
+    }
+    if (d2 >= rad * rad) {
+        return 0;
+    }
+    return (rad * rad - d2) * 256 / (2 * rad - 1);
+}
+
+typedef struct {
+    int w, h;                   // whole picture; the cover sits in its top-right corner
+    int size;                   // cover edge
+    int fade_l, fade_b;         // px over which the cover melts into the tint
+    int rad;                    // corner radius of the picture
+    uint32_t left;              // background at the left edge
+    uint32_t tint;              // background beside and below the cover
+    uint32_t corner;            // colour behind the rounded corners
+    int light;                  // 256 = as is, lower = dimmed towards corner
+    const uint16_t *back;       // optional tiled backdrop (GD_W x 4) seen through the corners
+    int back_x, back_y;         // position of the picture on it
+} bake_opt_t;
+
+static void set_dsc(lv_image_dsc_t *d, const void *px, lv_color_format_t cf, int w, int h, int bpp)
+{
+    d->header.magic = LV_IMAGE_HEADER_MAGIC;
+    d->header.cf = cf;
+    d->header.w = w;
+    d->header.h = h;
+    d->header.stride = w * bpp;
+    d->data_size = (uint32_t)(w * h * bpp);
+    d->data = (const uint8_t *)px;
+}
+
+// Four dithered rows of a left -> tint gradient that is flat from x = flat on.
+static void bake_gradient(uint16_t *px, int w, int flat, uint32_t left, uint32_t tint)
+{
+    rgb_t l = rgb_of(left), t = rgb_of(tint);
+    for (int x = 0; x < w; x++) {
+        rgb_t c = x < flat ? mix(t, l, x * 256 / flat) : t;
+        for (int y = 0; y < 4; y++) {
+            px[y * w + x] = dither565(c, x, y);
+        }
     }
 }
 
-static void rebuild_cards(void)
+static void bake(bake_t *b, uint16_t *px, const gd_game_t *g, const bake_opt_t *o)
 {
-    if (!g_games) {
-        return;
+    const int n = o->size, w = o->w, h = o->h, x0 = w - n;
+    const uint16_t *src = (g->cover_loaded && g->cover_data) ? (const uint16_t *)g->cover_data : NULL;
+    const rgb_t tint = rgb_of(o->tint), corner = rgb_of(o->corner);
+    const int step = ((GD_COVER_SIZE - 1) << 8) / (n - 1);
+
+    bake_gradient(px, w, LV_MAX(x0, 1), o->left, o->tint);
+    for (int y = 4; y < h; y++) {
+        memcpy(&px[y * w], &px[(y & 3) * w], (size_t)w * 2);
     }
-    lv_obj_clean(s_grid);
-    s_card_count = 0;
-    s_build_game = 0;
-    s_build_shown = 0;
-    s_building = true;
-    lv_obj_scroll_to_y(s_grid, 0, LV_ANIM_OFF);
-    update_tabs();
-    build_cards_chunk(10);
-}
-static void update_card_covers(void)
-{
-    for (int i = 0; i < s_card_count; i++) {
-        if (!s_cards[i].shown) {
-            int idx = s_cards[i].game;
-            if (idx >= 0 && idx < g_game_count && g_games[idx].cover_loaded) {
-                lv_image_set_src(s_cards[i].img, &g_games[idx].cover);
-                s_cards[i].shown = true;
+    for (int y = 0; src && y < n; y++) {
+        int sy = y * step, fy = sy & 0xFF;
+        const uint16_t *r0 = src + (sy >> 8) * GD_COVER_SIZE;
+        const uint16_t *r1 = (sy >> 8) + 1 < GD_COVER_SIZE ? r0 + GD_COVER_SIZE : r0;
+        uint16_t *out = &px[y * w + x0];
+        int ab = n - 1 - y < o->fade_b ? (n - 1 - y) * 256 / o->fade_b : 256;
+        for (int x = 0; x < n; x++) {
+            int sx = x * step, i = sx >> 8, fx = sx & 0xFF;
+            int j = i + 1 < GD_COVER_SIZE ? i + 1 : i;
+            rgb_t c = mix(mix(rgb_of565(r1[j]), rgb_of565(r1[i]), fx),
+                          mix(rgb_of565(r0[j]), rgb_of565(r0[i]), fx), fy);
+            int a = x < o->fade_l ? ab * x / o->fade_l : ab;
+            if (a < 256) {
+                c = mix(c, tint, a);
+            }
+            if (o->light < 256) {
+                c = mix(c, corner, o->light);
+            }
+            out[x] = dither565(c, x0 + x, y);
+        }
+    }
+    for (int y = 0; y < o->rad; y++) {
+        for (int x = 0; x < o->rad; x++) {
+            int a = corner_cover(o->rad - x, o->rad - y, o->rad);
+            if (a == 256) {
+                continue;
+            }
+            for (int k = 0; k < 4; k++) {
+                int cx = k & 1 ? w - 1 - x : x, cy = k & 2 ? h - 1 - y : y;
+                uint16_t *p = &px[cy * w + cx];
+                if (o->back) {
+                    uint16_t bc = o->back[((cy + o->back_y) & 3) * GD_W + cx + o->back_x];
+                    *p = a ? dither565(mix(rgb_of565(*p), rgb_of565(bc), a), cx, cy) : bc;
+                } else {
+                    *p = dither565(mix(rgb_of565(*p), corner, a), cx, cy);
+                }
             }
         }
     }
+    set_dsc(&b->dsc, px, LV_COLOR_FORMAT_RGB565, w, h, 2);
+    if (b->img) {
+        lv_image_set_src(b->img, &b->dsc);
+        lv_obj_invalidate(b->img);
+    }
+}
+
+// Struck-through regular price, chip and "-40%" badge
+static void set_sale(lv_obj_t *old, lv_obj_t *off, lv_obj_t *off_l, const gd_game_t *g)
+{
+    bool sale = on_sale(g);
+    show(old, sale);
+    show(off, sale);
+    if (sale) {
+        char t[24];
+        fmt_price(g->old_price, t, sizeof(t));
+        lv_label_set_text(old, t);
+        lv_label_set_text_fmt(off_l, "-%d%%", (g->old_price - g->price) * 100 / g->old_price);
+    }
+}
+
+static lv_obj_t *mk_chip(lv_obj_t *parent, int x, int y, int h, const lv_font_t *font, lv_obj_t **l)
+{
+    lv_obj_t *c = mk_obj(parent, x, y, LV_SIZE_CONTENT, h);
+    fill(c, C_CTRL, h / 2);
+    lv_obj_set_style_pad_hor(c, h / 2, 0);
+    *l = mk_label(c, "", font, 0xFFFFFF);
+    lv_obj_align(*l, LV_ALIGN_LEFT_MID, 0, 0);
+    return c;
+}
+
+static void set_chip(lv_obj_t *chip, lv_obj_t *l, gd_console_t c)
+{
+    lv_label_set_text(l, gd_console_name(c));
+    lv_obj_set_style_bg_color(chip, lv_color_hex(gd_console_color(c)), 0);
+    // Dark text on the light console colours keeps the chip readable.
+    bool dark = (c == GD_CONSOLE_SWITCH2 || c == GD_CONSOLE_XBOX);
+    lv_obj_set_style_text_color(l, lv_color_hex(dark ? C_INK : 0xFFFFFF), 0);
+}
+
+// ---- cards -------------------------------------------------------------------
+static void swipe(lv_event_t *e);
+
+static void card_click(lv_event_t *e)
+{
+    slot_t *s = (slot_t *)lv_event_get_user_data(e);
+    if (s->id) {
+        open_details(s->id);
+    }
+}
+
+static void build_slots(void)
+{
+    const layout_t *L = &LAYOUTS[s_view];
+    lv_obj_clean(s_grid);
+    memset(s_slot, 0, sizeof(s_slot));
+    for (int i = 0; i < L->cols * L->rows; i++) {
+        slot_t *s = &s_slot[i];
+        // RTL: the first card is the top-right one
+        int col = L->cols - 1 - i % L->cols;
+        s->card = mk_obj(s_grid, col * (L->w + GRID_GAP), (i / L->cols) * (L->h + GRID_GAP), L->w, L->h);
+        lv_obj_add_flag(s->card, LV_OBJ_FLAG_CLICKABLE);
+        show(s->card, false);
+        lv_obj_set_style_radius(s->card, 16, 0);
+        border(s->card, 0xFFFFFF, 0);
+        lv_obj_set_style_border_post(s->card, true, 0);
+        lv_obj_set_style_border_width(s->card, 3, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(s->card, card_click, LV_EVENT_CLICKED, s);
+
+        int cx = L->w - L->cover;
+        s->art.img = lv_image_create(s->card);
+        s->ph = mk_label(s->card, "", &gd_font_32, C_TEXT);
+        lv_obj_set_size(s->ph, L->cover, 40);
+        lv_obj_set_pos(s->ph, cx, L->cover / 2 - 20);
+        lv_obj_set_style_text_align(s->ph, LV_TEXT_ALIGN_CENTER, 0);
+
+        const lv_font_t *tf = &gd_font_16, *pf = &gd_font_32, *of = &gd_font_16, *cf = &gd_font_14;
+        int tx = 12, tw = cx - 14;
+        int chip_h = 22, title_y = 38, title_h = 62, price_y = 104, price_h = 40;
+        int title_x = tx, title_w = tw;
+        if (s_view == VIEW_2X3) {
+            tf = &gd_font_20; of = &gd_font_20; cf = &gd_font_16;
+            chip_h = 26; title_y = 160; title_h = 56; price_y = 100;
+            title_w = L->w - 28; title_x = 14;
+        } else if (s_view == VIEW_2X2) {
+            tf = &gd_font_24; pf = &gd_font_48; of = &gd_font_24; cf = &gd_font_20;
+            chip_h = 32; title_y = 54; title_h = 96; price_y = 160; price_h = 58;
+            tx = 16; tw = cx - 20; title_x = tx; title_w = tw;
+        }
+        s->chip = mk_chip(s->card, 0, 10, chip_h, cf, &s->chip_l);
+        lv_obj_align(s->chip, LV_ALIGN_TOP_RIGHT, -(L->cover + 4), 10);
+        s->title = mk_text(s->card, title_x, title_y, title_w, title_h, "", tf, C_TEXT, false);
+        s->price = mk_text(s->card, tx, price_y, tw, price_h, "", pf, C_TEXT, false);
+        s->old = mk_text(s->card, tx, 0, tw, lv_font_get_line_height(of), "", of, C_MUTED, false);
+        lv_obj_set_style_text_align(s->old, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_style_text_decor(s->old, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+        // Regular view: beside the price. Larger views: above / beside with room.
+        lv_obj_set_y(s->old, s_view == VIEW_2X3 ? price_y - 26 : price_y + price_h - lv_font_get_line_height(of) - 6);
+        if (s_view == VIEW_2X3) {
+            lv_obj_set_style_text_align(s->old, LV_TEXT_ALIGN_RIGHT, 0);
+        }
+
+        s->off = mk_chip(s->card, 0, 0, chip_h + 6, s_view == VIEW_2X2 ? &gd_font_24 : &gd_font_20, &s->off_l);
+        lv_obj_set_style_bg_color(s->off, lv_color_hex(C_AMBER), 0);
+        lv_obj_set_style_pad_hor(s->off, 8, 0);
+        lv_obj_set_style_radius(s->off, 8, 0);
+        lv_obj_set_style_text_color(s->off_l, lv_color_hex(C_INK), 0);
+        lv_obj_align(s->off, LV_ALIGN_TOP_RIGHT, -8, 8);
+    }
+}
+
+static void fill_slot(int i, int32_t id)
+{
+    const layout_t *L = &LAYOUTS[s_view];
+    slot_t *s = &s_slot[i];
+    static gd_game_t g;     // LVGL task only; too large for comfort on the stack
+    if (!id || !get_game(id, &g)) {
+        s->id = 0;
+        show(s->card, false);
+        return;
+    }
+    s->id = id;
+    s->has_cover = g.cover_loaded;
+    uint32_t tint = cover_tint(&g);
+    if (s_card_px) {
+        bake_opt_t o = {
+            .w = L->w, .h = L->h, .size = L->cover, .fade_l = L->cover / 3,
+            .fade_b = L->h > L->cover ? 36 : 0, .rad = 16,
+            .left = C_CARD, .tint = tint, .corner = C_BG, .light = 256,
+        };
+        bake(&s->art, s_card_px + i * L->w * L->h, &g, &o);
+    }
+    show(s->ph, !g.cover_loaded);
+    lv_label_set_text(s->ph, gd_console_name(g.console));
+    set_chip(s->chip, s->chip_l, g.console);
+    show(s->chip, g.cover_loaded);      // without a cover the console name is already the picture
+    set_title(s->title, g.title, lv_obj_get_style_text_font(s->title, 0), lv_obj_get_style_width(s->title, 0));
+    char p[24];
+    fmt_price(g.price, p, sizeof(p));
+    lv_label_set_text(s->price, p);
+    lv_obj_set_style_text_color(s->price, lv_color_hex(on_sale(&g) ? C_AMBER : C_TEXT), 0);
+    set_sale(s->old, s->off, s->off_l, &g);
+    show(s->card, true);
+}
+
+static int per_page(void)
+{
+    return s_kb_open ? LAYOUTS[s_view].cols : LAYOUTS[s_view].cols * LAYOUTS[s_view].rows;
+}
+
+static int page_count(void)
+{
+    int n = (s_list_n + per_page() - 1) / per_page();
+    return n < 1 ? 1 : n;
+}
+
+static lv_timer_t *s_fill_timer;
+static int s_fill_next;
+static uint32_t s_fill_t0;
+
+static void fill_step(lv_timer_t *t)
+{
+    int k = s_page * per_page() + s_fill_next;
+    if (s_fill_next < per_page() && k < s_list_n) {
+        fill_slot(s_fill_next++, s_list[k]);
+        return;
+    }
+    lv_timer_pause(t);
+    ESP_LOGI(TAG, "page %d ready in %u ms", s_page + 1, (unsigned)(gd_now_ms() - s_fill_t0));
+}
+
+static void fill_page(void)
+{
+    int pages = page_count(), pp = per_page();
+    s_page = LV_CLAMP(0, s_page, pages - 1);
+    int total = LAYOUTS[s_view].cols * LAYOUTS[s_view].rows;
+    for (int i = 0; i < total; i++) {
+        s_slot[i].id = 0;       // a card that is about to change must not open the old game
+        if (i >= pp || s_page * pp + i >= s_list_n) {
+            show(s_slot[i].card, false);
+        }
+    }
+    s_fill_next = 0;
+    s_fill_t0 = gd_now_ms();
+    lv_timer_resume(s_fill_timer);
+    show(s_empty, s_list_n == 0);
+    if (s_list_n == 0) {
+        show(s_empty_btn, g_in_stock_count > 0);
+        set_text(s_empty_l, g_in_stock_count > 0 ? "לא נמצאו משחקים שמתאימים לבחירה"
+                          : (g_game_count > 0 ? "בודקים מה נמצא במלאי בסניף..." : "הקטלוג נטען..."));
+    }
+
+    bool nav = !s_kb_open;
+    show(s_up, nav);
+    show(s_down, nav);
+    show(s_page_l, nav);
+    show(s_pages_l, nav);
+    show(s_track, nav);
+    lv_obj_set_style_bg_color(s_up, lv_color_hex(s_page > 0 ? C_BLUE : C_CTRL), 0);
+    lv_obj_set_style_bg_color(s_down, lv_color_hex(s_page < pages - 1 ? C_BLUE : C_CTRL), 0);
+    lv_label_set_text_fmt(s_page_l, "%d", s_page + 1);
+    lv_label_set_text_fmt(s_pages_l, "מתוך %d", pages);
+    int th = LV_MAX(100 / pages, 10);
+    lv_obj_set_height(s_thumb, th);
+    lv_obj_set_y(s_thumb, pages > 1 ? s_page * (100 - th) / (pages - 1) : 0);
+}
+
+static void go_page(int delta)
+{
+    int p = LV_CLAMP(0, s_page + delta, page_count() - 1);
+    if (p != s_page) {
+        s_page = p;
+        fill_page();
+    }
+}
+
+static void page_click(lv_event_t *e)
+{
+    go_page((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void swipe(lv_event_t *e)
+{
+    (void)e;
+    lv_indev_t *in = lv_indev_active();
+    if (!in) {
+        return;
+    }
+    lv_dir_t d = lv_indev_get_gesture_dir(in);
+    // Swiping up or towards the right brings the next page (RTL).
+    if (d == LV_DIR_TOP || d == LV_DIR_RIGHT) {
+        go_page(1);
+    } else if (d == LV_DIR_BOTTOM || d == LV_DIR_LEFT) {
+        go_page(-1);
+    } else {
+        return;
+    }
+    lv_indev_wait_release(in);
+}
+
+// ---- filters -----------------------------------------------------------------
+static bool contains_ci(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle);
+    for (; *hay; hay++) {
+        if (strncasecmp(hay, needle, n) == 0) {
+            return true;
+        }
+    }
+    return n == 0;
+}
+
+static int cmp_idx(const void *a, const void *b)
+{
+    const gd_game_t *x = &g_games[*(const int32_t *)a], *y = &g_games[*(const int32_t *)b];
+    if (s_sort != SORT_NAME && x->price != y->price) {
+        int px = x->price > 0 ? x->price : 1000000, py = y->price > 0 ? y->price : 1000000;
+        if (x->price <= 0 || y->price <= 0) {
+            return px - py;     // unknown prices last in both directions
+        }
+        return s_sort == SORT_CHEAP ? px - py : py - px;
+    }
+    int t = strcasecmp(x->title, y->title);
+    return t ? t : (x->id > y->id) - (x->id < y->id);
+}
+
+static void update_tabs(int sale_n)
+{
+    for (int i = 0; i < TAB_COUNT; i++) {
+        int tab = i == 0 ? TAB_ALL : (i == 1 ? TAB_SALE : i - 2);
+        int n = tab == TAB_ALL ? g_in_stock_count : (tab == TAB_SALE ? sale_n : g_console_counts[tab]);
+        const char *name = tab == TAB_ALL ? "הכול" : (tab == TAB_SALE ? "מבצעים" : gd_console_name((gd_console_t)tab));
+        uint32_t col = tab == TAB_ALL ? C_RED : (tab == TAB_SALE ? C_AMBER : gd_console_color((gd_console_t)tab));
+        bool on = s_tab == tab;
+        bool dark = tab == TAB_SALE || tab == GD_CONSOLE_SWITCH2 || tab == GD_CONSOLE_XBOX;
+        char t[48];
+        snprintf(t, sizeof(t), "%s  %d", name, n);
+        set_text(s_tab_l[i], t);
+        lv_obj_set_style_bg_color(s_tab_btn[i], lv_color_hex(on ? col : C_CTRL), 0);
+        lv_obj_set_style_border_color(s_tab_btn[i], lv_color_hex(col), 0);
+        lv_obj_set_style_text_color(s_tab_l[i], lv_color_hex(on && dark ? C_INK : C_TEXT), 0);
+        show(s_tab_btn[i], tab != TAB_SALE || sale_n > 0);
+    }
+}
+
+static void apply_filters(bool keep_page)
+{
+    int sale_n = 0;
+    data_lock();
+    s_list_n = 0;
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        if (g_games[i].in_stock && on_sale(&g_games[i])) {
+            sale_n++;
+        }
+    }
+    if (s_tab == TAB_SALE && sale_n == 0) {
+        s_tab = TAB_ALL;        // the last sale ended while it was open
+    }
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        const gd_game_t *g = &g_games[i];
+        if (!g->in_stock) {
+            continue;
+        }
+        if (s_search_open) {
+            if (!contains_ci(g->title, s_query)) {
+                continue;       // search looks through all consoles
+            }
+        } else if (s_tab == TAB_SALE ? !on_sale(g) : (s_tab >= 0 && (int)g->console != s_tab)) {
+            continue;
+        }
+        if (s_budget && (g->price < BUDGET_MIN[s_budget] || g->price > BUDGET_MAX[s_budget])) {
+            continue;
+        }
+        s_list[s_list_n++] = i;
+    }
+    qsort(s_list, (size_t)s_list_n, sizeof(s_list[0]), cmp_idx);
+    for (int i = 0; i < s_list_n; i++) {
+        s_list[i] = g_games[s_list[i]].id;
+    }
+    data_unlock();
+
+    if (!keep_page) {
+        s_page = 0;
+    }
+    update_tabs(sale_n);
+    char t[64];
+    snprintf(t, sizeof(t), I_TAG "  %s", s_budget ? BUDGET_NAMES[s_budget] : "תקציב");
+    set_text(s_budget_l, t);
+    lv_obj_set_style_bg_color(s_budget_btn, lv_color_hex(s_budget ? C_BLUE : C_CTRL), 0);
+    snprintf(t, sizeof(t), I_SORT "  %s", SORT_NAMES[s_sort]);
+    set_text(s_sort_l, t);
+    if (s_list_n == 1) {
+        snprintf(t, sizeof(t), "נמצא משחק אחד");
+    } else {
+        snprintf(t, sizeof(t), "נמצאו %d משחקים", s_list_n);
+    }
+    set_text(s_result_l, t);
+    fill_page();
 }
 
 static void tab_click(lv_event_t *e)
 {
-    int tab = (int)(intptr_t)lv_event_get_user_data(e);
-    s_filter = tab - 1;
-    rebuild_cards();
+    s_tab = (int)(intptr_t)lv_event_get_user_data(e);
+    apply_filters(false);
 }
 
-static void apply_view_mode(view_mode_t mode)
+static void set_view(view_mode_t v)
 {
-    if (mode < VIEW_3X3 || mode >= VIEW_MODE_COUNT) {
-        mode = VIEW_3X3;
+    static const char *next[VIEW_MODE_COUNT] = {I_ZOOM "  הגדלה", I_ZOOM "  עוד הגדלה", I_ZOOM "  רגיל"};
+    if (v < VIEW_3X3 || v >= VIEW_MODE_COUNT) {
+        v = VIEW_3X3;
     }
-    s_view_mode = mode;
-    if (s_view_lbl) {
-        lv_label_set_text(s_view_lbl, VIEW_LABELS[s_view_mode]);
+    int first = s_page * per_page();
+    s_view = v;
+    s_page = first / per_page();        // stay near the same games
+    set_text(s_zoom_l, next[v]);
+    build_slots();
+    fill_page();
+    ESP_LOGI(TAG, "view mode %d", (int)v);
+}
+
+static void note_search(void)
+{
+    if (!s_search_open || strlen(s_query) < 3) {
+        return;
     }
-    lv_display_trigger_activity(NULL);
-    ESP_LOGI(TAG, "view mode -> %s", VIEW_LABELS[s_view_mode]);
-    rebuild_cards();
+    s_searches++;
+    if (s_list_n > 0 || s_budget) {
+        return;
+    }
+    int k = 0;
+    while (k < MISS_MAX - 1 && s_miss[k].n && strcmp(s_miss[k].q, s_query) != 0) {
+        k++;
+    }
+    int n = strcmp(s_miss[k].q, s_query) == 0 ? s_miss[k].n + 1 : 1;
+    memmove(&s_miss[1], &s_miss[0], (size_t)k * sizeof(s_miss[0]));     // latest first
+    snprintf(s_miss[0].q, sizeof(s_miss[0].q), "%s", s_query);
+    s_miss[0].n = n;
 }
 
-static void view_click(lv_event_t *e)
+static void set_search(bool open, bool kb)
 {
-    apply_view_mode((view_mode_t)((s_view_mode + 1) % VIEW_MODE_COUNT));
+    if (!open) {
+        note_search();
+    }
+    if (kb && s_view != VIEW_3X3) {
+        set_view(VIEW_3X3);     // one full row of results fits above the keyboard
+    }
+    if (open != s_search_open) {
+        s_query[0] = 0;
+    }
+    s_search_open = open;
+    s_kb_open = open && kb;
+    show(s_searchbar, open);
+    show(s_tabs, !open);
+    show(s_kb, s_kb_open);
+    lv_obj_set_style_bg_color(s_search_btn, lv_color_hex(open ? C_BLUE : C_CTRL), 0);
+    lv_label_set_text_fmt(s_query_l, "%s%s", s_query, s_kb_open ? "_" : "");
+    apply_filters(false);
 }
 
-static void scroll_up_cb(lv_event_t *e)
+static void zoom_click(lv_event_t *e)
 {
-    int step = (s_view_mode == VIEW_3X3) ? (3 * 148) : (2 * 224);
-    lv_obj_scroll_by_bounded(s_grid, 0, step, LV_ANIM_OFF);
+    (void)e;
+    if (s_kb_open) {
+        set_search(true, false);
+    }
+    set_view((view_mode_t)((s_view + 1) % VIEW_MODE_COUNT));
 }
 
-static void scroll_down_cb(lv_event_t *e)
+static void reset_filters(lv_event_t *e)
 {
-    int step = (s_view_mode == VIEW_3X3) ? (3 * 148) : (2 * 224);
-    lv_obj_scroll_by_bounded(s_grid, 0, -step, LV_ANIM_OFF);
+    (void)e;
+    s_tab = TAB_ALL;
+    s_sort = SORT_CHEAP;
+    s_budget = 0;
+    set_search(false, false);
 }
 
-static void sync_click(lv_event_t *e)
+// ---- search ------------------------------------------------------------------
+// Titles are stored in Latin letters only (see clean_title), so is the keyboard.
+static const char *KB_MAP[] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+    "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
+    "A", "S", "D", "F", "G", "H", "J", "K", "L", I_BKSP, "\n",
+    "Z", "X", "C", "V", "B", "N", "M", "רווח", "הצגה", ""};
+
+static void kb_click(lv_event_t *e)
 {
-    gd_net_request_sync();
-    snprintf(g_status.note, sizeof(g_status.note), "Sync requested");
+    lv_obj_t *kb = lv_event_get_target_obj(e);
+    uint32_t id = lv_buttonmatrix_get_selected_button(kb);
+    const char *k = id == LV_BUTTONMATRIX_BUTTON_NONE ? NULL : lv_buttonmatrix_get_button_text(kb, id);
+    if (!k) {
+        return;
+    }
+    size_t n = strlen(s_query);
+    if (strcmp(k, "הצגה") == 0) {
+        s_kb_open = false;
+        show(s_kb, false);
+    } else if (strcmp(k, I_BKSP) == 0) {
+        if (n) {
+            s_query[n - 1] = 0;
+        }
+    } else if (n + 1 < sizeof(s_query)) {
+        bool space = strcmp(k, "רווח") == 0;
+        if (space && n == 0) {
+            return;
+        }
+        s_query[n] = space ? ' ' : (char)tolower((unsigned char)k[0]);
+        s_query[n + 1] = 0;
+    }
+    lv_label_set_text_fmt(s_query_l, "%s%s", s_query, s_kb_open ? "_" : "");
+    apply_filters(false);
+}
+
+static void search_click(lv_event_t *e)
+{
+    (void)e;
+    set_search(!s_search_open, true);
+}
+
+static void query_click(lv_event_t *e)
+{
+    (void)e;
+    if (!s_kb_open) {
+        set_search(true, true);
+    }
+}
+
+static void search_close(lv_event_t *e)
+{
+    (void)e;
+    set_search(false, false);
+}
+
+// ---- option popup (budget / sort) ---------------------------------------------
+static bool s_popup_sort;
+
+static void popup_close(lv_event_t *e)
+{
+    (void)e;
+    if (s_popup) {
+        lv_obj_delete_async(s_popup);
+        s_popup = NULL;
+    }
+}
+
+static void popup_pick(lv_event_t *e)
+{
+    int v = (int)(intptr_t)lv_event_get_user_data(e);
+    if (s_popup_sort) {
+        s_sort = (sort_t)v;
+    } else {
+        s_budget = v;
+    }
+    popup_close(NULL);
+    apply_filters(false);
+}
+
+static lv_obj_t *mk_overlay(lv_event_cb_t close_cb)
+{
+    lv_obj_t *o = mk_obj(s_scr, 0, 0, GD_W, GD_H);
+    lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    if (close_cb) {
+        lv_obj_add_event_cb(o, close_cb, LV_EVENT_CLICKED, NULL);
+    }
+    return o;
+}
+
+static void popup_open(lv_event_t *e)
+{
+    s_popup_sort = (bool)(intptr_t)lv_event_get_user_data(e);
+    int n = s_popup_sort ? SORT_COUNT : BUDGET_COUNT;
+    int cur = s_popup_sort ? (int)s_sort : s_budget;
+    lv_obj_t *anchor = s_popup_sort ? s_sort_btn : s_budget_btn;
+    popup_close(NULL);
+    s_popup = mk_overlay(popup_close);
+    // Opens under its button, like a menu; no dimming, so only this area redraws.
+    lv_obj_t *p = mk_obj(s_popup, lv_obj_get_x(anchor), HEAD_H - 2, lv_obj_get_width(anchor) + 40, 16 + n * 62);
+    lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);
+    fill(p, 0x101823, 18);
+    border(p, 0x4B6584, 2);
+    for (int i = 0; i < n; i++) {
+        mk_btn(p, 8, 8 + i * 62, lv_obj_get_width(anchor) + 20, 54, i == cur ? C_BLUE : C_CTRL, 12,
+               s_popup_sort ? SORT_NAMES[i] : BUDGET_NAMES[i], &gd_font_20, popup_pick,
+               (void *)(intptr_t)i, NULL);
+    }
+}
+
+// ---- game details ------------------------------------------------------------
+// The bundled descriptions are 440x72 bitmaps (light text on a dark box). Turn
+// one into an alpha mask at display size, so the text sits on any background,
+// and push every line to the right edge, where Hebrew lines start.
+static void bake_desc(void)
+{
+    if (!g_desc_buf || !s_desc_a8) {
+        return;
+    }
+    const uint16_t *src = (const uint16_t *)g_desc_buf;
+    uint8_t *a = s_desc_a8 + DESC_W * DESC_H;       // scratch, kept out of internal RAM
+    static int8_t ink[GD_DESC_H];
+    int bg = g6(src[0]), fg = bg + 8;
+    for (int i = 0; i < GD_DESC_W * GD_DESC_H; i++) {
+        fg = LV_MAX(fg, g6(src[i]));
+    }
+    memset(a, 0, GD_DESC_W * GD_DESC_H);
+    for (int y = 0; y < GD_DESC_H; y++) {
+        ink[y] = 0;
+        for (int x = 0; x < GD_DESC_W; x++) {
+            if (g6(src[y * GD_DESC_W + x]) > bg + 6) {
+                ink[y] = 1;
+                break;
+            }
+        }
+    }
+    for (int y = 0; y < GD_DESC_H;) {
+        if (!ink[y]) {
+            y++;
+            continue;
+        }
+        int end = y, right = 0;
+        while (end < GD_DESC_H && ink[end]) {
+            for (int x = GD_DESC_W - 1; x > right; x--) {
+                if (g6(src[end * GD_DESC_W + x]) > bg + 6) {
+                    right = x;
+                }
+            }
+            end++;
+        }
+        int shift = LV_MAX(GD_DESC_W - 3 - right, 0);   // keep the soft edge of the last letter
+        for (int yy = y; yy < end; yy++) {
+            for (int x = 0; x <= right + 2 && x + shift < GD_DESC_W; x++) {
+                int v = (g6(src[yy * GD_DESC_W + x]) - bg) * 255 / (fg - bg);
+                a[yy * GD_DESC_W + x + shift] = (uint8_t)LV_CLAMP(0, v, 255);
+            }
+        }
+        y = end;
+    }
+    for (int y = 0; y < DESC_H; y++) {
+        int sy = y * ((GD_DESC_H - 1) * 256 / (DESC_H - 1)), y0 = sy >> 8, fy = sy & 255;
+        int y1 = LV_MIN(y0 + 1, GD_DESC_H - 1);
+        for (int x = 0; x < DESC_W; x++) {
+            int sx = x * ((GD_DESC_W - 1) * 256 / (DESC_W - 1)), x0 = sx >> 8, fx = sx & 255;
+            int x1 = LV_MIN(x0 + 1, GD_DESC_W - 1);
+            int t = a[y0 * GD_DESC_W + x0] * (256 - fx) + a[y0 * GD_DESC_W + x1] * fx;
+            int u = a[y1 * GD_DESC_W + x0] * (256 - fx) + a[y1 * GD_DESC_W + x1] * fx;
+            s_desc_a8[y * DESC_W + x] = (uint8_t)((t * (256 - fy) + u * fy) >> 16);
+        }
+    }
+    set_dsc(&s_desc_dsc, s_desc_a8, LV_COLOR_FORMAT_A8, DESC_W, DESC_H, 1);
 }
 
 static void close_details(void)
 {
-    if (s_modal) {
-        lv_obj_delete(s_modal);
-        s_modal = NULL;
+    if (s_detail) {
+        lv_obj_delete_async(s_detail);
+        s_detail = NULL;
     }
-    s_modal_game = -1;
-    s_modal_desc = NULL;
-    s_modal_desc_msg = NULL;
-    s_modal_cover = NULL;
+    s_detail_id = 0;
+    s_detail_stock = NULL;
+    s_desc_img = NULL;
+    s_desc_msg = NULL;
     s_desc_requested = false;
     s_desc_shown = false;
+    s_hero.img = NULL;
+    memset(s_sim, 0, sizeof(s_sim));
 }
 
-static void overlay_click(lv_event_t *e)
+static void detail_close(lv_event_t *e)
 {
     (void)e;
-    // The whole modal is a dismiss target: tapping the panel, cover, title
-    // or description closes it, exactly like tapping the dark backdrop.
     close_details();
 }
 
-static void close_btn_click(lv_event_t *e)
+static void sim_click(lv_event_t *e)
 {
-    close_details();
+    open_details((int32_t)(intptr_t)lv_event_get_user_data(e));
 }
 
-static void open_details(int idx)
+// Same console, closest price
+static int find_similar(const gd_game_t *g, int32_t *out)
 {
-    if (idx < 0 || idx >= g_game_count) {
-        return;
-    }
-    close_details();
-    s_modal_game = idx;
-    gd_game_t *g = &g_games[idx];
-
-    s_modal = lv_obj_create(lv_layer_top());
-    lv_obj_remove_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(s_modal, GD_W, GD_H);
-    lv_obj_set_pos(s_modal, 0, 0);
-    lv_obj_set_style_bg_color(s_modal, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_modal, LV_OPA_70, 0);
-    lv_obj_set_style_border_width(s_modal, 0, 0);
-    lv_obj_set_style_radius(s_modal, 0, 0);
-    lv_obj_set_style_pad_all(s_modal, 0, 0);
-    lv_obj_add_event_cb(s_modal, overlay_click, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *panel = lv_obj_create(s_modal);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(panel, 920, 500);
-    lv_obj_center(panel);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x111923), 0);
-    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(panel, 1, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(0x2A3A4D), 0);
-    lv_obj_set_style_radius(panel, 18, 0);
-    lv_obj_set_style_pad_all(panel, 0, 0);
-    lv_obj_set_style_clip_corner(panel, true, 0);
-    lv_obj_add_event_cb(panel, overlay_click, LV_EVENT_CLICKED, NULL);
-
-    lv_obj_t *stripe = mk_obj(panel);
-    lv_obj_set_size(stripe, 920, 5);
-    lv_obj_set_style_bg_color(stripe, lv_color_hex(C_RED), 0);
-    lv_obj_set_style_bg_opa(stripe, LV_OPA_COVER, 0);
-
-    lv_obj_t *close = lv_button_create(panel);
-    lv_obj_set_size(close, 40, 40);
-    lv_obj_set_pos(close, 864, 16);
-    lv_obj_set_style_bg_color(close, lv_color_hex(0x1E293B), 0);
-    lv_obj_set_style_radius(close, 12, 0);
-    lv_obj_set_style_shadow_width(close, 0, 0);
-    lv_obj_set_style_border_width(close, 0, 0);
-    lv_obj_add_event_cb(close, close_btn_click, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *xl = mk_label(close, "X", &lv_font_montserrat_18, C_TEXT);
-    lv_obj_center(xl);
-
-    lv_obj_t *box = mk_obj(panel);
-    lv_obj_set_pos(box, 28, 28);
-    lv_obj_set_size(box, 200, 200);
-    lv_obj_set_style_bg_color(box, lv_color_hex(0x0F172A), 0);
-    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(box, 14, 0);
-    lv_obj_set_style_clip_corner(box, true, 0);
-    s_modal_cover = lv_image_create(box);
-    lv_obj_set_size(s_modal_cover, 192, 192);
-    lv_obj_center(s_modal_cover);
-    lv_image_set_inner_align(s_modal_cover, LV_IMAGE_ALIGN_CENTER);
-    if (g->cover_loaded) {
-        lv_image_set_src(s_modal_cover, &g->cover);
-        lv_image_set_scale(s_modal_cover, 512);
-    } else {
-        lv_image_set_src(s_modal_cover, &s_ph);
-        lv_image_set_scale(s_modal_cover, 512);
-    }
-
-    lv_obj_t *chip = mk_obj(panel);
-    lv_obj_set_size(chip, LV_SIZE_CONTENT, 24);
-    lv_obj_set_pos(chip, 28, 244);
-    lv_obj_set_style_pad_left(chip, 10, 0);
-    lv_obj_set_style_pad_right(chip, 10, 0);
-    lv_obj_set_style_radius(chip, 12, 0);
-    lv_obj_set_style_bg_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-    lv_obj_set_style_bg_opa(chip, LV_OPA_20, 0);
-    lv_obj_set_style_border_width(chip, 1, 0);
-    lv_obj_set_style_border_color(chip, lv_color_hex(gd_console_color(g->console)), 0);
-    lv_obj_t *cl = mk_label(chip, gd_console_name(g->console), &lv_font_montserrat_12, C_TEXT);
-    lv_obj_center(cl);
-
-    lv_obj_t *stock = mk_obj(panel);
-    lv_obj_set_pos(stock, 132, 244);
-    lv_obj_set_size(stock, 96, 24);
-    lv_obj_set_style_radius(stock, 12, 0);
-    lv_obj_set_style_bg_color(stock, lv_color_hex(C_GREEN), 0);
-    lv_obj_set_style_bg_opa(stock, LV_OPA_20, 0);
-    lv_obj_set_style_border_width(stock, 1, 0);
-    lv_obj_set_style_border_color(stock, lv_color_hex(C_GREEN), 0);
-    lv_obj_t *sl = mk_label(stock, "IN STOCK", &lv_font_montserrat_12, C_GREEN);
-    lv_obj_center(sl);
-
-    char price[32];
-    fmt_price(g->price, price, sizeof(price));
-    lv_obj_t *pl = mk_label(panel, price, &lv_font_montserrat_32, C_TEXT);
-    lv_obj_set_pos(pl, 28, 278);
-    lv_obj_set_size(pl, 210, 40);
-
-    lv_obj_t *avail = mk_label(panel, "Available at BUG Holon Mall", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(avail, 28, 322);
-    lv_obj_set_size(avail, 210, 36);
-    lv_label_set_long_mode(avail, LV_LABEL_LONG_MODE_WRAP);
-
-    lv_obj_t *title = mk_label(panel, g->title, &lv_font_montserrat_28, C_TEXT);
-    lv_obj_set_pos(title, 260, 24);
-    lv_obj_set_size(title, 632, 70);
-    lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
-
-    char meta[128];
-    snprintf(meta, sizeof(meta), "%s   |   SKU %s", gd_console_name(g->console), g->sku[0] ? g->sku : "-");
-    lv_obj_t *ml = mk_label(panel, meta, &lv_font_montserrat_14, C_MUTED);
-    lv_obj_set_pos(ml, 260, 96);
-    lv_obj_set_size(ml, 632, 22);
-
-    lv_obj_t *div = mk_obj(panel);
-    lv_obj_set_pos(div, 260, 126);
-    lv_obj_set_size(div, 632, 1);
-    lv_obj_set_style_bg_color(div, lv_color_hex(C_LINE), 0);
-    lv_obj_set_style_bg_opa(div, LV_OPA_COVER, 0);
-
-    s_modal_desc = lv_image_create(panel);
-    lv_obj_set_pos(s_modal_desc, 260, 144);
-    lv_obj_set_size(s_modal_desc, 616, 101);
-    lv_obj_add_flag(s_modal_desc, LV_OBJ_FLAG_HIDDEN);
-    lv_image_set_scale(s_modal_desc, 358);
-    lv_image_set_inner_align(s_modal_desc, LV_IMAGE_ALIGN_CENTER);
-
-    s_modal_desc_msg = mk_label(panel, "Loading Hebrew description...", &lv_font_montserrat_14, C_MUTED);
-    lv_obj_set_pos(s_modal_desc_msg, 260, 156);
-    lv_obj_set_size(s_modal_desc_msg, 632, 40);
-    lv_label_set_long_mode(s_modal_desc_msg, LV_LABEL_LONG_MODE_WRAP);
-
-    lv_obj_t *dot = mk_obj(panel);
-    lv_obj_set_pos(dot, 260, 438);
-    lv_obj_set_size(dot, 8, 8);
-    lv_obj_set_style_radius(dot, 4, 0);
-    lv_obj_set_style_bg_color(dot, lv_color_hex(C_GREEN), 0);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-    lv_obj_t *instock = mk_label(panel, "In stock at BUG Holon Mall  -  Branch 40", &lv_font_montserrat_14, C_GREEN);
-    lv_obj_set_pos(instock, 276, 430);
-    lv_obj_set_size(instock, 560, 24);
-
-    lv_obj_t *hint = mk_label(panel, "Tap anywhere to close", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(hint, 260, 462);
-    lv_obj_set_size(hint, 400, 18);
-
-    if (g_desc_ready_id == g->id && g_desc_buf) {
-        if (s_modal_desc_msg) {
-            lv_obj_add_flag(s_modal_desc_msg, LV_OBJ_FLAG_HIDDEN);
+    int best[SIMILAR], n = 0;
+    data_lock();
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        const gd_game_t *o = &g_games[i];
+        if (!o->in_stock || o->id == g->id || o->console != g->console || o->price <= 0) {
+            continue;
         }
-        lv_obj_remove_flag(s_modal_desc, LV_OBJ_FLAG_HIDDEN);
-        lv_image_set_src(s_modal_desc, &s_desc_dsc);
-        s_desc_shown = true;
+        int d = abs(o->price - g->price), k = n;
+        while (k > 0 && best[k - 1] > d) {
+            k--;
+        }
+        if (k >= SIMILAR) {
+            continue;
+        }
+        if (n < SIMILAR) {
+            n++;
+        }
+        for (int m = n - 1; m > k; m--) {
+            best[m] = best[m - 1];
+            out[m] = out[m - 1];
+        }
+        best[k] = d;
+        out[k] = o->id;
     }
-
-    // Transparent full-screen catcher: any tap closes the details,
-    // including taps on the panel, image and X button.
-    lv_obj_t *catcher = lv_obj_create(s_modal);
-    lv_obj_remove_flag(catcher, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(catcher, GD_W, GD_H);
-    lv_obj_set_pos(catcher, 0, 0);
-    lv_obj_set_style_bg_opa(catcher, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(catcher, 0, 0);
-    lv_obj_set_style_radius(catcher, 0, 0);
-    lv_obj_set_style_pad_all(catcher, 0, 0);
-    lv_obj_add_flag(catcher, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(catcher, close_btn_click, LV_EVENT_CLICKED, NULL);
+    data_unlock();
+    return n;
 }
 
-static void update_modal(void)
+static void note_view(int32_t id)
 {
-    if (!s_modal || s_modal_game < 0 || s_modal_game >= g_game_count) {
+    int low = 0;
+    s_opened++;
+    for (int i = 0; i < VIEWS_MAX; i++) {
+        if (s_views[i].id == id) {
+            s_views[i].n++;
+            return;
+        }
+        if (s_views[i].n < s_views[low].n) {
+            low = i;
+        }
+    }
+    s_views[low].id = id;       // a full table drops its least viewed game
+    s_views[low].n = 1;
+}
+
+// Opening a game moves its branch check to the front of the queue, so the answer
+// can change while the page is open. Say so instead of keeping the old claim.
+static void update_detail_stock(void)
+{
+    static gd_game_t g;
+    char t[96];
+    if (!s_detail_stock || !get_game(s_detail_id, &g)) {
         return;
     }
-    gd_game_t *g = &g_games[s_modal_game];
+    unsigned ago = g.stock_checked_ms ? (unsigned)((gd_now_ms() - g.stock_checked_ms) / 60000) : 0;
+    if (!g.in_stock) {
+        snprintf(t, sizeof(t), "אזל כרגע מהמלאי בסניף חולון");
+    } else if (g.stock_checked_ms && ago < 2) {
+        snprintf(t, sizeof(t), "במלאי בסניף חולון, נבדק עכשיו");
+    } else if (ago >= 2 && ago < 120) {
+        snprintf(t, sizeof(t), "במלאי בסניף חולון, נבדק לפני %u דקות", ago);
+    } else {
+        snprintf(t, sizeof(t), "במלאי בסניף חולון");
+    }
+    if (strcmp(lv_label_get_text(s_detail_stock), t) != 0) {
+        lv_label_set_text(s_detail_stock, t);
+        lv_obj_set_style_text_color(s_detail_stock, lv_color_hex(g.in_stock ? C_GREEN : C_AMBER), 0);
+    }
+}
+
+static void open_details(int32_t id)
+{
+    static gd_game_t g, o;
+    if (!get_game(id, &g)) {
+        return;
+    }
+    close_details();
+    s_detail_id = id;
+    note_view(id);
+    s_hero_cover = g.cover_loaded;
+    uint32_t tint = cover_tint(&g);
+
+    s_detail = mk_overlay(NULL);
+    fill(s_detail, C_BG, 0);
+    const int hx = GD_W - MAX_COVER - 36;
+    if (s_back_px) {
+        bake_gradient(s_back_px, GD_W, hx - 24, C_BG, tint);
+        set_dsc(&s_back_dsc, s_back_px, LV_COLOR_FORMAT_RGB565, GD_W, 4, 2);
+        lv_obj_t *back = lv_image_create(s_detail);
+        lv_obj_set_size(back, GD_W, GD_H);
+        lv_image_set_inner_align(back, LV_IMAGE_ALIGN_TILE);
+        lv_image_set_src(back, &s_back_dsc);
+    }
+
+    s_hero.img = lv_image_create(s_detail);
+    lv_obj_set_pos(s_hero.img, hx, 32);
+    bake_opt_t bo = {.w = MAX_COVER, .h = MAX_COVER, .size = MAX_COVER, .rad = 22, .left = tint, .tint = tint,
+                     .corner = tint, .light = 256};
+    if (s_over_px) {
+        bake(&s_hero, s_over_px, &g, &bo);
+    }
+    if (!g.cover_loaded) {
+        lv_obj_t *ph = mk_label(s_detail, gd_console_name(g.console), &gd_font_32, C_TEXT);
+        lv_obj_align_to(ph, s_hero.img, LV_ALIGN_CENTER, 0, 0);
+    }
+
+    mk_btn(s_detail, 28, 28, 132, 56, C_CTRL, 16, I_CLOSE "  חזרה", &gd_font_20, detail_close, NULL, NULL);
+
+    const int tx = 28, tw = hx - 28 - 30;
+    lv_obj_t *cl, *chip = mk_chip(s_detail, 0, 0, 32, &gd_font_20, &cl);
+    set_chip(chip, cl, g.console);
+    lv_obj_align(chip, LV_ALIGN_TOP_RIGHT, -(GD_W - hx + 30), 34);
+    s_detail_stock = mk_text(s_detail, 170, 36, hx - 30 - 170 - 104, 28, "", &gd_font_20, C_GREEN, true);
+    update_detail_stock();
+    set_title(mk_text(s_detail, tx, 80, tw, 80, "", &gd_font_32, C_TEXT, false), g.title, &gd_font_32, tw);
+
+    char p[24];
+    fmt_price(g.price, p, sizeof(p));
+    lv_obj_t *price = mk_label(s_detail, p, &gd_font_48, on_sale(&g) ? C_AMBER : C_TEXT);
+    lv_obj_align(price, LV_ALIGN_TOP_RIGHT, -(GD_W - hx + 30), 164);
+    if (on_sale(&g)) {
+        lv_obj_t *old = mk_label(s_detail, "", &gd_font_24, C_MUTED), *ol;
+        lv_obj_set_style_text_decor(old, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+        lv_obj_t *off = mk_chip(s_detail, 0, 0, 36, &gd_font_24, &ol);
+        lv_obj_set_style_bg_color(off, lv_color_hex(C_AMBER), 0);
+        lv_obj_set_style_radius(off, 10, 0);
+        lv_obj_set_style_text_color(ol, lv_color_hex(C_INK), 0);
+        set_sale(old, off, ol, &g);
+        lv_obj_align_to(old, price, LV_ALIGN_OUT_LEFT_MID, -18, 0);
+        lv_obj_align_to(off, old, LV_ALIGN_OUT_LEFT_MID, -18, 0);
+    }
+
+    s_desc_img = lv_image_create(s_detail);
+    lv_obj_set_pos(s_desc_img, hx - 30 - DESC_W, 236);
+    lv_obj_set_style_image_recolor(s_desc_img, lv_color_hex(0xDCE5F0), 0);
+    lv_obj_set_style_image_recolor_opa(s_desc_img, LV_OPA_COVER, 0);
+    show(s_desc_img, false);
+    s_desc_msg = mk_text(s_detail, tx, 244, tw, 28, "טוען תיאור...", &gd_font_20, C_MUTED, true);
+
+    int32_t sim[SIMILAR];
+    int n = find_similar(&g, sim);
+    if (n) {
+        mk_text(s_detail, GD_W - 36 - 500, 340, 500, 28, "עוד משחקים במחיר דומה", &gd_font_20, C_TEXT, true);
+    }
+    uint16_t *px = s_over_px ? s_over_px + MAX_COVER * MAX_COVER : NULL;
+    const int cw = 180, gap = 14;
+    for (int i = 0; i < n; i++) {
+        if (!get_game(sim[i], &o)) {
+            continue;
+        }
+        lv_obj_t *c = mk_obj(s_detail, GD_W - 36 - cw - i * (cw + gap), 376, cw, 200);
+        lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
+        fill(c, C_CARD, 16);
+        border(c, 0xFFFFFF, 0);
+        lv_obj_set_style_border_width(c, 3, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(c, sim_click, LV_EVENT_CLICKED, (void *)(intptr_t)o.id);
+        s_sim[i].img = lv_image_create(c);
+        lv_obj_set_pos(s_sim[i].img, (cw - 96) / 2, 12);
+        uint32_t st = cover_tint(&o);
+        bake_opt_t so = {.w = 96, .h = 96, .size = 96, .rad = 12, .left = st, .tint = st,
+                         .corner = C_CARD, .light = 256};
+        if (px) {
+            bake(&s_sim[i], px + i * 96 * 96, &o, &so);
+        }
+        lv_obj_t *t = mk_text(c, 8, 116, cw - 16, 22, o.title, &gd_font_16, C_TEXT, false);
+        lv_obj_set_style_text_align(t, LV_TEXT_ALIGN_CENTER, 0);
+        fmt_price(o.price, p, sizeof(p));
+        lv_obj_t *pl = mk_text(c, 8, 146, cw - 16, 40, p, &gd_font_32, on_sale(&o) ? C_AMBER : C_TEXT, false);
+        lv_obj_set_style_text_align(pl, LV_TEXT_ALIGN_CENTER, 0);
+    }
+}
+
+static void update_detail(void)
+{
+    if (!s_detail) {
+        return;
+    }
+    update_detail_stock();
     if (!s_desc_requested) {
         s_desc_requested = true;
-        gd_net_request_desc(g->id);
+        gd_net_request_desc(s_detail_id);
     }
     if (s_desc_shown) {
         return;
     }
-    if (g_desc_ready_id == g->id) {
-        if (s_modal_desc_msg) {
-            lv_obj_add_flag(s_modal_desc_msg, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (s_modal_desc) {
-            lv_obj_remove_flag(s_modal_desc, LV_OBJ_FLAG_HIDDEN);
-            lv_image_set_src(s_modal_desc, &s_desc_dsc);
-        }
+    if (g_desc_ready_id == s_detail_id && s_desc_a8) {
+        bake_desc();
+        lv_image_set_src(s_desc_img, &s_desc_dsc);
+        show(s_desc_img, true);
+        show(s_desc_msg, false);
         s_desc_shown = true;
-    } else if (g_desc_failed_id == g->id) {
-        if (s_modal_desc_msg) {
-            lv_label_set_text(s_modal_desc_msg, "Hebrew description is available when the kiosk is online.");
-        }
+    } else if (g_desc_failed_id == s_detail_id) {
+        set_text(s_desc_msg, "אין כרגע תיאור למשחק הזה");
     }
 }
 
+// ---- welcome screen ----------------------------------------------------------
+// Games for the spotlight: the biggest discounts, then whatever has a cover.
+static void welcome_pick(void)
+{
+    int off[WELCOME_POOL];
+    s_wel_n = 0;
+    data_lock();
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        const gd_game_t *g = &g_games[i];
+        if (!g->in_stock || !g->cover_loaded) {
+            continue;
+        }
+        int d = on_sale(g) ? (g->old_price - g->price) * 100 / g->old_price : 0, k = s_wel_n;
+        while (k > 0 && off[k - 1] < d) {
+            k--;
+        }
+        if (k >= WELCOME_POOL) {
+            continue;
+        }
+        if (s_wel_n < WELCOME_POOL) {
+            s_wel_n++;
+        }
+        for (int m = s_wel_n - 1; m > k; m--) {
+            off[m] = off[m - 1];
+            s_wel_pool[m] = s_wel_pool[m - 1];
+        }
+        off[k] = d;
+        s_wel_pool[k] = g->id;
+    }
+    data_unlock();
+}
+
+static void welcome_fill(void)
+{
+    static gd_game_t g;
+    uint16_t *px = s_over_px;
+    uint32_t tint = C_HEAD;
+    int32_t mid = s_wel_n ? s_wel_pool[(s_wel_first + WELCOME_N / 2) % s_wel_n] : 0;
+    bool have = mid && get_game(mid, &g);
+    if (have) {
+        tint = cover_tint(&g);
+        set_text(s_wel_title, g.title);
+        char p[24];
+        fmt_price(g.price, p, sizeof(p));
+        lv_label_set_text(s_wel_price, p);
+        lv_obj_set_style_text_color(s_wel_price, lv_color_hex(on_sale(&g) ? C_AMBER : C_TEXT), 0);
+        set_sale(s_wel_old, s_wel_off, s_wel_off_l, &g);
+        lv_obj_align(s_wel_price, LV_ALIGN_TOP_MID, 0, 416);
+        lv_obj_align_to(s_wel_old, s_wel_price, LV_ALIGN_OUT_LEFT_MID, -20, 0);
+        lv_obj_align_to(s_wel_off, s_wel_price, LV_ALIGN_OUT_RIGHT_MID, 20, 0);
+    }
+    show(s_wel_title, have);
+    show(s_wel_price, have);
+    if (!have) {
+        show(s_wel_old, false);
+        show(s_wel_off, false);
+    }
+    if (s_back_px) {            // a soft spotlight in the colour of the middle cover
+        rgb_t t = rgb_of(tint), b = rgb_of(C_BG);
+        for (int x = 0; x < GD_W; x++) {
+            int a = 256 - abs(x - GD_W / 2) * 256 / (GD_W / 2);
+            rgb_t c = mix(t, b, a * a / 256);
+            for (int y = 0; y < 4; y++) {
+                s_back_px[y * GD_W + x] = dither565(c, x, y);
+            }
+        }
+        set_dsc(&s_back_dsc, s_back_px, LV_COLOR_FORMAT_RGB565, GD_W, 4, 2);
+        lv_image_set_src(s_wel_back, &s_back_dsc);
+        lv_obj_invalidate(s_wel_back);
+    }
+    for (int i = 0; i < WELCOME_N; i++) {
+        int32_t id = i < s_wel_n ? s_wel_pool[(s_wel_first + i) % s_wel_n] : 0;
+        if (s_wel_n && s_wel_n < WELCOME_N) {
+            id = i == WELCOME_N / 2 ? mid : 0;
+        }
+        s_wel_id[i] = id;
+        show(s_wel[i].img, id != 0);
+        if (px && id && get_game(id, &g)) {
+            int cx = lv_obj_get_style_x(s_wel[i].img, 0) + WEL_SIZE[i] / 2;
+            int a = 256 - abs(cx - GD_W / 2) * 256 / (GD_W / 2);
+            rgb_t c = mix(rgb_of(tint), rgb_of(C_BG), a * a / 256);
+            uint32_t back = ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.b;
+            bake_opt_t o = {.w = WEL_SIZE[i], .h = WEL_SIZE[i], .size = WEL_SIZE[i], .rad = 18, .left = back,
+                            .tint = back, .corner = back, .light = WEL_LIGHT[i],
+                            .back = s_back_px, .back_x = cx - WEL_SIZE[i] / 2,
+                            .back_y = lv_obj_get_style_y(s_wel[i].img, 0)};
+            bake(&s_wel[i], px, &g, &o);
+        }
+        px = px ? px + WEL_SIZE[i] * WEL_SIZE[i] : NULL;
+    }
+    lv_label_set_text_fmt(s_wel_count, "%d משחקים במלאי בסניף", g_in_stock_count);
+    s_wel_at = lv_tick_get();
+}
+
+static void welcome_close(lv_event_t *e)
+{
+    (void)e;
+    s_visits++;
+    show(s_welcome, false);
+}
+
+static void welcome_game(lv_event_t *e)
+{
+    int32_t id = s_wel_id[(int)(intptr_t)lv_event_get_user_data(e)];
+    welcome_close(NULL);
+    if (id) {
+        open_details(id);
+    }
+}
+
+static void build_welcome(void)
+{
+    static const int cx[WELCOME_N] = {112, 288, 512, 736, 912};
+    s_welcome = mk_overlay(welcome_close);
+    fill(s_welcome, C_BG, 0);
+    s_wel_back = lv_image_create(s_welcome);
+    lv_obj_set_size(s_wel_back, GD_W, GD_H);
+    lv_image_set_inner_align(s_wel_back, LV_IMAGE_ALIGN_TILE);
+    lv_obj_t *logo = mk_obj(s_welcome, 912, 24, 88, 56);
+    fill(logo, C_RED, 16);
+    lv_obj_center(mk_label(logo, "BUG", &gd_font_32, 0xFFFFFF));
+    s_wel_count = mk_text(s_welcome, 24, 40, 300, 28, "", &gd_font_20, C_MUTED, true);
+    lv_obj_set_style_text_align(s_wel_count, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_t *t = mk_label(s_welcome, "מה משחקים היום?", &gd_font_48, C_TEXT);
+    lv_obj_set_style_base_dir(t, LV_BASE_DIR_RTL, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 28);
+    for (int i = 0; i < WELCOME_N; i++) {
+        s_wel[i].img = lv_image_create(s_welcome);
+        lv_obj_set_pos(s_wel[i].img, cx[i] - WEL_SIZE[i] / 2, 232 - WEL_SIZE[i] / 2);
+        lv_obj_add_flag(s_wel[i].img, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_wel[i].img, welcome_game, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+    s_wel_title = mk_text(s_welcome, 162, 372, 700, 40, "", &gd_font_32, C_TEXT, false);
+    lv_obj_set_style_text_align(s_wel_title, LV_TEXT_ALIGN_CENTER, 0);
+    s_wel_price = mk_label(s_welcome, "", &gd_font_48, C_TEXT);
+    s_wel_old = mk_label(s_welcome, "", &gd_font_24, C_MUTED);
+    lv_obj_set_style_text_decor(s_wel_old, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+    s_wel_off = mk_chip(s_welcome, 0, 0, 40, &gd_font_24, &s_wel_off_l);
+    lv_obj_set_style_bg_color(s_wel_off, lv_color_hex(C_AMBER), 0);
+    lv_obj_set_style_radius(s_wel_off, 10, 0);
+    lv_obj_set_style_text_color(s_wel_off_l, lv_color_hex(C_INK), 0);
+    lv_obj_t *b = mk_obj(s_welcome, 352, 502, 320, 70);
+    fill(b, C_RED, 35);
+    lv_obj_t *bl = mk_label(b, "געו כדי להתחיל", &gd_font_32, 0xFFFFFF);
+    lv_obj_set_style_base_dir(bl, LV_BASE_DIR_RTL, 0);
+    lv_obj_center(bl);
+    show(s_welcome, false);
+}
+
+static bool welcome_visible(void)
+{
+    return s_welcome && !lv_obj_has_flag(s_welcome, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void welcome_open(void)
+{
+    popup_close(NULL);
+    close_details();
+    show(s_staff, false);
+    reset_filters(NULL);
+    if (s_view != VIEW_3X3) {
+        set_view(VIEW_3X3);
+    }
+    s_wel_first = 0;
+    welcome_pick();
+    if (s_wel_n >= WELCOME_N) {
+        s_wel_first = s_wel_n - WELCOME_N / 2;  // start with the best deal in the middle
+    }
+    welcome_fill();
+    lv_obj_move_foreground(s_welcome);
+    show(s_welcome, true);
+}
+
+// ---- manager screen (hold the BUG logo for two seconds) ---------------------------
+static void staff_update(void)
+{
+    if (!s_staff || lv_obj_has_flag(s_staff, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    static gd_game_t g;
+    char t[256];
+    int sales = 0;
+    data_lock();
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        sales += g_games[i].in_stock && on_sale(&g_games[i]);
+    }
+    data_unlock();
+    const int stat[4] = {s_visits, s_opened, s_searches, sales};
+    for (int i = 0; i < 4; i++) {
+        snprintf(t, sizeof(t), "%d", stat[i]);
+        set_text(s_stat_l[i], t);
+    }
+
+    bool used[VIEWS_MAX] = {false};
+    int most = 0;
+    for (int r = 0; r < TOP_N; r++) {
+        int b = -1;
+        for (int i = 0; i < VIEWS_MAX; i++) {
+            if (!used[i] && s_views[i].n > 0 && (b < 0 || s_views[i].n > s_views[b].n)) {
+                b = i;
+            }
+        }
+        bool on = b >= 0 && get_game(s_views[b].id, &g);
+        if (b >= 0) {
+            used[b] = true;
+        }
+        show(s_top_l[r], on || r == 0);
+        show(s_top_n[r], on);
+        show(s_top_bar[r], on);
+        if (on) {
+            most = most ? most : s_views[b].n;
+            set_text(s_top_l[r], g.title);
+            snprintf(t, sizeof(t), "%d", s_views[b].n);
+            set_text(s_top_n[r], t);
+            int w = LV_MAX(400 * s_views[b].n / most, 8);
+            lv_obj_set_width(s_top_bar[r], w);
+            lv_obj_set_x(s_top_bar[r], 996 - w);
+        } else if (r == 0) {
+            set_text(s_top_l[0], "עוד לא נפתחו משחקים");
+        }
+    }
+    for (int i = 0; i < MISS_MAX; i++) {
+        t[0] = 0;
+        if (s_miss[i].n) {
+            snprintf(t, sizeof(t), s_miss[i].n > 1 ? "%s  (x%d)" : "%s", s_miss[i].q, s_miss[i].n);
+        } else if (i == 0) {
+            snprintf(t, sizeof(t), "אין כרגע");
+        }
+        set_text(s_miss_l[i], t);
+    }
+
+    unsigned up = (unsigned)(gd_now_ms() / 60000);
+    snprintf(t, sizeof(t), "נספר מאז ההפעלה, לפני %u שעות ו-%u דקות\nרשת: %s, כתובת: %s, %s", up / 60, up % 60,
+             g_status.wifi_connected ? (g_status.ssid[0] ? g_status.ssid : "Wi-Fi") : "לא מחובר לרשת",
+             g_status.wifi_connected ? g_status.ip : "-",
+             g_status.syncing ? "מסנכרן מול האתר" : (g_status.server_online ? "מעודכן מהאתר" : "מוצג מהזיכרון"));
+    set_text(s_staff_l, t);
+}
+
+static void staff_close(lv_event_t *e)
+{
+    (void)e;
+    show(s_staff, false);
+}
+
+static void sync_click(lv_event_t *e)
+{
+    (void)e;
+    gd_net_request_sync();
+    snprintf(g_status.note, sizeof(g_status.note), "Sync requested");
+}
+
+static void logo_press(lv_event_t *e)
+{
+    static uint32_t t0;
+    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+        t0 = lv_tick_get();
+    } else if (t0 && lv_tick_elaps(t0) >= 2000) {
+        t0 = 0;
+        lv_obj_move_foreground(s_staff);
+        show(s_staff, true);
+        staff_update();
+        lv_indev_wait_release(lv_indev_active());
+    }
+}
+
+static void build_staff(void)
+{
+    static const char *stat[4] = {"ביקורים", "משחקים שנפתחו", "חיפושים", "במבצע עכשיו"};
+    static const uint32_t color[4] = {0x60A5FA, C_GREEN, 0xC084FC, C_AMBER};
+    s_staff = mk_overlay(NULL);
+    fill(s_staff, C_BG, 0);
+    mk_text(s_staff, 500, 24, 496, 42, "מסך מנהל", &gd_font_32, C_TEXT, true);
+    mk_btn(s_staff, 28, 16, 132, 56, C_CTRL, 16, I_CLOSE "  סגירה", &gd_font_20, staff_close, NULL, NULL);
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *c = mk_obj(s_staff, 28 + (3 - i) * 245, 88, 233, 108);
+        fill(c, C_CARD, 16);
+        s_stat_l[i] = mk_text(c, 16, 6, 201, 58, "0", &gd_font_48, color[i], false);
+        mk_text(c, 16, 70, 201, 28, stat[i], &gd_font_20, C_MUTED, true);
+    }
+    mk_text(s_staff, 496, 214, 500, 32, "המשחקים הנצפים ביותר", &gd_font_24, C_TEXT, true);
+    for (int i = 0; i < TOP_N; i++) {
+        int y = 256 + i * 48;
+        s_top_l[i] = mk_text(s_staff, 496, y, 500, 24, "", &gd_font_20, C_TEXT, false);
+        s_top_bar[i] = mk_obj(s_staff, 988, y + 28, 8, 10);
+        fill(s_top_bar[i], C_BLUE, 5);
+        s_top_n[i] = mk_text(s_staff, 496, y + 18, 90, 26, "", &gd_font_20, C_MUTED, false);
+        lv_obj_set_style_text_align(s_top_n[i], LV_TEXT_ALIGN_LEFT, 0);
+    }
+    mk_text(s_staff, 28, 214, 420, 32, "חיפשו ולא מצאו", &gd_font_24, C_TEXT, true);
+    for (int i = 0; i < MISS_MAX; i++) {
+        s_miss_l[i] = mk_text(s_staff, 28, 262 + i * 44, 420, 32, "", &gd_font_24, C_AMBER, false);
+    }
+    s_staff_l = mk_text(s_staff, 280, 522, 716, 60, "", &gd_font_20, C_MUTED, true);
+    mk_btn(s_staff, 28, 520, 222, 60, C_RED, 14, I_SYNC "  סנכרון עכשיו", &gd_font_20, sync_click, NULL, NULL);
+    show(s_staff, false);
+}
+
+// ---- Wi-Fi setup ---------------------------------------------------------------
 static void portal_cancel_click(lv_event_t *e)
 {
+    (void)e;
     gd_net_portal_stop();
 }
 
 static void build_portal(void)
 {
-    s_portal = lv_obj_create(lv_layer_top());
-    lv_obj_remove_flag(s_portal, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(s_portal, GD_W, GD_H);
-    lv_obj_set_pos(s_portal, 0, 0);
-    lv_obj_set_style_bg_color(s_portal, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_portal, LV_OPA_80, 0);
-    lv_obj_set_style_border_width(s_portal, 0, 0);
-    lv_obj_set_style_radius(s_portal, 0, 0);
-    lv_obj_set_style_pad_all(s_portal, 0, 0);
-
-    lv_obj_t *panel = lv_obj_create(s_portal);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(panel, 640, 400);
-    lv_obj_center(panel);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x111923), 0);
-    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(panel, 1, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(0x2A3A4D), 0);
-    lv_obj_set_style_radius(panel, 20, 0);
-    lv_obj_set_style_pad_all(panel, 0, 0);
-    lv_obj_set_style_clip_corner(panel, true, 0);
-
-    lv_obj_t *stripe = mk_obj(panel);
-    lv_obj_set_size(stripe, 640, 6);
-    lv_obj_set_style_bg_color(stripe, lv_color_hex(C_RED), 0);
-    lv_obj_set_style_bg_opa(stripe, LV_OPA_COVER, 0);
-
-    lv_obj_t *title = mk_label(panel, "Wi-Fi Setup", &lv_font_montserrat_28, C_TEXT);
-    lv_obj_set_pos(title, 36, 28);
-    lv_obj_set_size(title, 568, 40);
-
-    lv_obj_t *s1 = mk_label(panel, "1. On your phone, connect to this Wi-Fi network:", &lv_font_montserrat_14, C_MUTED);
-    lv_obj_set_pos(s1, 36, 82);
-    lv_obj_set_size(s1, 568, 22);
-
-    lv_obj_t *ssid = mk_label(panel, GD_AP_SSID, &lv_font_montserrat_24, C_TEXT);
-    lv_obj_set_pos(ssid, 36, 108);
-    lv_obj_set_size(ssid, 568, 30);
-
-    lv_obj_t *pw = mk_label(panel, "Password:  " GD_AP_PASS, &lv_font_montserrat_18, C_GREEN);
-    lv_obj_set_pos(pw, 36, 142);
-    lv_obj_set_size(pw, 568, 26);
-
-    lv_obj_t *s2 = mk_label(panel, "2. The setup page opens automatically.", &lv_font_montserrat_14, C_MUTED);
-    lv_obj_set_pos(s2, 36, 188);
-    lv_obj_set_size(s2, 568, 22);
-
-    lv_obj_t *s3 = mk_label(panel, "If it does not, open  http://192.168.4.1", &lv_font_montserrat_14, 0x60A5FA);
-    lv_obj_set_pos(s3, 36, 212);
-    lv_obj_set_size(s3, 568, 22);
-
-    s_portal_note = mk_label(panel, "Waiting for setup...", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(s_portal_note, 36, 252);
-    lv_obj_set_size(s_portal_note, 568, 40);
-    lv_label_set_long_mode(s_portal_note, LV_LABEL_LONG_MODE_WRAP);
-
-    lv_obj_t *spin = lv_spinner_create(panel);
-    lv_obj_set_size(spin, 34, 34);
-    lv_obj_set_pos(spin, 36, 318);
-    lv_obj_set_style_arc_color(spin, lv_color_hex(C_RED), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(spin, 4, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(spin, lv_color_hex(0x263445), LV_PART_MAIN);
-    lv_obj_set_style_arc_width(spin, 4, LV_PART_MAIN);
-
-    lv_obj_t *cancel = lv_button_create(panel);
-    lv_obj_set_size(cancel, 160, 42);
-    lv_obj_set_pos(cancel, 444, 314);
-    lv_obj_set_style_bg_color(cancel, lv_color_hex(0x1E293B), 0);
-    lv_obj_set_style_radius(cancel, 12, 0);
-    lv_obj_set_style_shadow_width(cancel, 0, 0);
-    lv_obj_set_style_border_width(cancel, 1, 0);
-    lv_obj_set_style_border_color(cancel, lv_color_hex(0x334155), 0);
-    lv_obj_add_event_cb(cancel, portal_cancel_click, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *ctl = mk_label(cancel, "Cancel", &lv_font_montserrat_14, C_TEXT);
-    lv_obj_center(ctl);
-
-    lv_obj_add_flag(s_portal, LV_OBJ_FLAG_HIDDEN);
-    s_portal_shown = false;
+    s_portal = mk_obj(lv_layer_top(), 0, 0, GD_W, GD_H);
+    lv_obj_add_flag(s_portal, LV_OBJ_FLAG_CLICKABLE);
+    fill(s_portal, C_BG, 0);
+    lv_obj_t *p = mk_obj(s_portal, 192, 80, 640, 440);
+    fill(p, 0x101823, 20);
+    border(p, 0x4B6584, 2);
+    mk_text(p, 36, 28, 568, 42, "חיבור לרשת Wi-Fi", &gd_font_32, C_TEXT, true);
+    mk_text(p, 36, 92, 568, 28, "1. התחברו מהטלפון לרשת הזו:", &gd_font_20, C_MUTED, true);
+    mk_text(p, 36, 124, 568, 34, GD_AP_SSID, &gd_font_24, C_TEXT, false);
+    mk_text(p, 36, 164, 568, 28, "סיסמה: " GD_AP_PASS, &gd_font_20, C_GREEN, true);
+    mk_text(p, 36, 218, 568, 28, "2. דף ההגדרה ייפתח מעצמו. אם לא, גלשו לכתובת:", &gd_font_20, C_MUTED, true);
+    mk_text(p, 36, 250, 568, 34, "http://192.168.4.1", &gd_font_24, 0x60A5FA, false);
+    s_portal_note = mk_text(p, 220, 368, 384, 28, "", &gd_font_16, C_MUTED, false);
+    mk_btn(p, 36, 350, 160, 60, C_CTRL, 14, "ביטול", &gd_font_20, portal_cancel_click, NULL, NULL);
+    show(s_portal, false);
 }
 
 static void update_portal(void)
@@ -824,358 +1654,237 @@ static void update_portal(void)
     bool active = g_status.portal_active;
     if (active != s_last_portal_state) {
         s_last_portal_state = active;
-        if (active) {
-            if (s_modal) {
-                close_details();
-            }
-            if (!s_portal) {
-                build_portal();
-            }
-            if (s_portal) {
-                lv_obj_remove_flag(s_portal, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_move_foreground(s_portal);
-                s_portal_shown = true;
-            }
-        } else if (s_portal) {
-            lv_obj_add_flag(s_portal, LV_OBJ_FLAG_HIDDEN);
-            s_portal_shown = false;
+        if (active && !s_portal) {
+            build_portal();
         }
+        if (active) {
+            close_details();
+        }
+        show(s_portal, active);
+        s_portal_shown = active;
     }
-    if (active && s_portal_shown && s_portal_note) {
-        lv_label_set_text(s_portal_note, g_status.note[0] ? g_status.note : "Waiting for setup...");
+    if (active && s_portal_note) {
+        set_text(s_portal_note, g_status.note[0] ? g_status.note : "Waiting for setup...");
     }
 }
 
+// ---- status --------------------------------------------------------------------
 static void update_status(void)
 {
-    const char *badge = "CACHE";
-    uint32_t bcol = 0x334155;
-    uint32_t txt = 0xE2E8F0;
-    if (g_status.portal_active) {
-        badge = "SETUP";
-        bcol = C_AMBER;
-        txt = 0x451A03;
-    } else if (g_status.syncing) {
-        badge = "SYNC";
-        bcol = C_AMBER;
-        txt = 0x451A03;
-    } else if (g_status.server_online) {
-        badge = "LIVE";
-        bcol = C_GREEN;
-        txt = 0x052E16;
+    char t[96];
+    uint32_t col = C_MUTED;
+    if (g_status.syncing) {
+        snprintf(t, sizeof(t), "מעדכן מחירים...");
+        col = C_AMBER;
+    } else if (g_status.last_sync_ms) {
+        unsigned min = (unsigned)((gd_now_ms() - g_status.last_sync_ms) / 60000);
+        if (min < 1) {
+            snprintf(t, sizeof(t), "המחירים עודכנו עכשיו");
+        } else if (min == 1) {
+            snprintf(t, sizeof(t), "המחירים עודכנו לפני דקה");
+        } else if (min < 120) {
+            snprintf(t, sizeof(t), "המחירים עודכנו לפני %u דקות", min);
+        } else {
+            snprintf(t, sizeof(t), "המחירים עודכנו לפני %u שעות", min / 60);
+        }
+        col = min < 120 ? C_GREEN : C_AMBER;
+    } else {
+        snprintf(t, sizeof(t), "ממתין לעדכון מחירים");
     }
-    if (s_live_pill) {
-        lv_obj_set_style_bg_color(s_live_pill, lv_color_hex(bcol), 0);
-        lv_obj_set_style_bg_opa(s_live_pill, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(s_live_pill, lv_color_hex(bcol), 0);
-        lv_obj_set_style_bg_color(s_live_dot, lv_color_hex(txt), 0);
-        lv_obj_set_style_bg_opa(s_live_dot, LV_OPA_COVER, 0);
-        lv_obj_set_style_text_color(s_live_lbl, lv_color_hex(txt), 0);
-        lv_label_set_text(s_live_lbl, badge);
+    static uint32_t last = 1;
+    if (col != last) {
+        last = col;
+        lv_obj_set_style_bg_color(s_dot, lv_color_hex(col), 0);
     }
+    set_text(s_fresh_l, t);
+    staff_update();
+}
 
-    if (s_ip_lbl) {
-        if (g_status.portal_active) {
-            lv_label_set_text(s_ip_lbl, "192.168.4.1 (setup)");
-        } else if (g_status.wifi_connected) {
-            lv_label_set_text(s_ip_lbl, g_status.ip);
-        } else {
-            lv_label_set_text(s_ip_lbl, "");
+static void refresh_covers(void)
+{
+    static gd_game_t g;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        if (s_slot[i].card && s_slot[i].id && !s_slot[i].has_cover &&
+            get_game(s_slot[i].id, &g) && g.cover_loaded) {
+            fill_slot(i, s_slot[i].id);
         }
     }
-
-    if (s_sync_lbl) {
-        char buf[160];
-        if (g_status.portal_active) {
-            snprintf(buf, sizeof(buf), "%s", g_status.note[0] ? g_status.note : "Open the setup page on your phone");
-        } else if (g_status.syncing) {
-            snprintf(buf, sizeof(buf), "Syncing live from BUG.co.il...");
-        } else if (g_in_stock_count > 0 && g_status.last_sync_ms) {
-            uint32_t age = (gd_now_ms() - g_status.last_sync_ms) / 1000;
-            char when[32];
-            if (age < 60) {
-                snprintf(when, sizeof(when), "%us ago", (unsigned)age);
-            } else if (age < 3600) {
-                snprintf(when, sizeof(when), "%um ago", (unsigned)(age / 60));
-            } else {
-                snprintf(when, sizeof(when), "%uh ago", (unsigned)(age / 3600));
-            }
-            snprintf(buf, sizeof(buf), "Synced %s  |  %d games", when, g_in_stock_count);
-        } else if (g_in_stock_count > 0) {
-            snprintf(buf, sizeof(buf), "Cached catalog  |  %d games", g_in_stock_count);
-        } else {
-            snprintf(buf, sizeof(buf), "Connecting to BUG.co.il...");
+    if (s_detail && !s_hero_cover && get_game(s_detail_id, &g) && g.cover_loaded) {
+        s_opened--;             // a redraw, not a new view
+        for (int i = 0; i < VIEWS_MAX; i++) {
+            s_views[i].n -= s_views[i].id == s_detail_id;
         }
-        lv_label_set_text(s_sync_lbl, buf);
-    }
-
-    if (s_foot_left) {
-        char buf[96];
-        if (g_status.covers_loaded > 0) {
-            snprintf(buf, sizeof(buf), "In stock only  |  %d games  |  %d covers cached",
-                     g_in_stock_count, g_status.covers_loaded);
-        } else {
-            snprintf(buf, sizeof(buf), "In stock only  |  %d games", g_in_stock_count);
-        }
-        lv_label_set_text(s_foot_left, buf);
-    }
-    if (s_foot_right) {
-        char buf[96];
-        if (g_status.wifi_connected) {
-            snprintf(buf, sizeof(buf), "%s  |  %s", g_status.ssid[0] ? g_status.ssid : "Wi-Fi", g_status.ip);
-        } else {
-            snprintf(buf, sizeof(buf), "GameDeck IoT  |  offline");
-        }
-        lv_label_set_text(s_foot_right, buf);
+        open_details(s_detail_id);
     }
 }
 
 static void ui_tick(lv_timer_t *t)
 {
-    if (s_building) {
-        build_cards_chunk(10);
-    }
-    if (g_ui_catalog_dirty) {
+    (void)t;
+    static uint32_t filtered_at;
+    if (g_ui_catalog_dirty || lv_tick_elaps(filtered_at) >= 600000u) {     // also expires old discounts
         g_ui_catalog_dirty = false;
-        update_tabs();
-        rebuild_cards();
+        filtered_at = lv_tick_get();
+        apply_filters(true);    // a background sync must not throw a shopper to page 1
     }
     if (g_ui_covers_dirty) {
         g_ui_covers_dirty = false;
-        update_card_covers();
+        refresh_covers();
     }
     update_status();
-    update_modal();
+    update_detail();
     update_portal();
-    if (s_view_mode != VIEW_3X3 && !s_modal && !s_portal_shown &&
-        lv_display_get_inactive_time(NULL) >= VIEW_IDLE_RESET_MS) {
-        ESP_LOGI(TAG, "inactivity 2m -> resetting view mode to 3x3");
-        apply_view_mode(VIEW_3X3);
-    }
-}
-
-static void build_placeholder(void)
-{
-    s_ph_data = (uint16_t *)heap_caps_malloc(GD_COVER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_ph_data) {
+    if (s_portal_shown) {
         return;
     }
-    for (int y = 0; y < GD_COVER_SIZE; y++) {
-        for (int x = 0; x < GD_COVER_SIZE; x++) {
-            uint16_t c = (((x / 12) + (y / 12)) & 1) ? 0x1E293B : 0x172029;
-            s_ph_data[y * GD_COVER_SIZE + x] = c;
+    if (welcome_visible()) {
+        if (lv_tick_elaps(s_wel_at) >= WELCOME_STEP_MS) {
+            welcome_pick();     // prices and stock may have changed meanwhile
+            s_wel_first = s_wel_n ? (s_wel_first + 1) % s_wel_n : 0;
+            welcome_fill();
         }
+    } else if (g_in_stock_count > 0 && lv_display_get_inactive_time(NULL) >= IDLE_RESET_MS) {
+        ESP_LOGI(TAG, "idle: reset filters and show the welcome screen");
+        welcome_open();
     }
-    s_ph.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_ph.header.cf = LV_COLOR_FORMAT_RGB565;
-    s_ph.header.w = GD_COVER_SIZE;
-    s_ph.header.h = GD_COVER_SIZE;
-    s_ph.header.stride = GD_COVER_SIZE * 2;
-    s_ph.data_size = GD_COVER_BYTES;
-    s_ph.data = (const uint8_t *)s_ph_data;
 }
 
-static void build_header(lv_obj_t *scr)
+// ---- construction ---------------------------------------------------------------
+static void build_header(void)
 {
-    lv_obj_t *hdr = mk_obj(scr);
-    lv_obj_set_pos(hdr, 0, 0);
-    lv_obj_set_size(hdr, GD_W, HEADER_H);
-    lv_obj_set_style_bg_color(hdr, lv_color_hex(C_PANEL), 0);
-    lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(hdr, 1, 0);
-    lv_obj_set_style_border_side(hdr, LV_BORDER_SIDE_BOTTOM, 0);
-    lv_obj_set_style_border_color(hdr, lv_color_hex(0x1E293B), 0);
-    lv_obj_remove_flag(hdr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *h = mk_obj(s_scr, 0, 0, GD_W, HEAD_H);
+    fill(h, C_HEAD, 0);
 
-    lv_obj_t *logo = mk_obj(hdr);
-    lv_obj_set_pos(logo, 16, 11);
-    lv_obj_set_size(logo, 40, 40);
-    lv_obj_set_style_bg_color(logo, lv_color_hex(C_RED), 0);
-    lv_obj_set_style_bg_opa(logo, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(logo, 11, 0);
-    lv_obj_t *ll = mk_label(logo, "BUG", &lv_font_montserrat_14, 0xFFFFFF);
-    lv_obj_center(ll);
+    lv_obj_t *logo = mk_obj(h, 936, 8, 72, 48);
+    fill(logo, C_RED, 14);
+    lv_obj_add_flag(logo, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(logo, logo_press, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(logo, logo_press, LV_EVENT_PRESSING, NULL);
+    lv_obj_center(mk_label(logo, "BUG", &gd_font_24, 0xFFFFFF));
 
-    lv_obj_t *t1 = mk_label(hdr, "BUG - HOLON MALL", &lv_font_montserrat_20, C_TEXT);
-    lv_obj_set_pos(t1, 66, 8);
-    lv_obj_set_size(t1, 290, 24);
-    lv_obj_t *t2 = mk_label(hdr, "Branch 40  |  GameDeck IoT", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(t2, 66, 33);
-    lv_obj_set_size(t2, 290, 18);
+    mk_text(h, 700, 6, 224, 30, "קניון חולון", &gd_font_24, C_TEXT, true);
+    s_dot = mk_obj(h, 914, 44, 9, 9);
+    fill(s_dot, C_MUTED, 5);
+    s_fresh_l = mk_text(h, 684, 38, 222, 20, "", &gd_font_14, C_MUTED, true);
 
-    s_view_btn = lv_button_create(hdr);
-    lv_obj_set_size(s_view_btn, 108, 40);
-    lv_obj_set_pos(s_view_btn, 392, 11);
-    lv_obj_set_style_bg_color(s_view_btn, lv_color_hex(0x0070D1), 0);
-    lv_obj_set_style_bg_color(s_view_btn, lv_color_hex(0x003B73), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(s_view_btn, 12, 0);
-    lv_obj_set_style_border_width(s_view_btn, 2, 0);
-    lv_obj_set_style_border_color(s_view_btn, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_shadow_width(s_view_btn, 0, 0);
-    lv_obj_add_event_cb(s_view_btn, view_click, LV_EVENT_CLICKED, NULL);
-    s_view_lbl = mk_label(s_view_btn, VIEW_LABELS[s_view_mode], &lv_font_montserrat_24, 0xFFFFFF);
-    lv_obj_center(s_view_lbl);
-
-    s_live_pill = mk_obj(hdr);
-    lv_obj_set_pos(s_live_pill, 540, 13);
-    lv_obj_set_size(s_live_pill, 74, 24);
-    lv_obj_set_style_radius(s_live_pill, 12, 0);
-    lv_obj_set_style_border_width(s_live_pill, 0, 0);
-    s_live_dot = mk_obj(s_live_pill);
-    lv_obj_set_pos(s_live_dot, 9, 8);
-    lv_obj_set_size(s_live_dot, 8, 8);
-    lv_obj_set_style_radius(s_live_dot, 4, 0);
-    s_live_lbl = mk_label(s_live_pill, "CACHE", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(s_live_lbl, 22, 4);
-    lv_obj_set_size(s_live_lbl, 48, 16);
-
-    s_ip_lbl = mk_label(hdr, "", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(s_ip_lbl, 624, 16);
-    lv_obj_set_size(s_ip_lbl, 116, 18);
-
-    s_sync_lbl = mk_label(hdr, "Searching for GameDeck server...", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(s_sync_lbl, 540, 38);
-    lv_obj_set_size(s_sync_lbl, 200, 16);
-
-    lv_obj_t *sync = lv_button_create(hdr);
-    lv_obj_set_size(sync, 200, 36);
-    lv_obj_set_pos(sync, 748, 13);
-    lv_obj_set_style_bg_color(sync, lv_color_hex(C_RED), 0);
-    lv_obj_set_style_radius(sync, 10, 0);
-    lv_obj_set_style_shadow_width(sync, 0, 0);
-    lv_obj_set_style_border_width(sync, 0, 0);
-    lv_obj_add_event_cb(sync, sync_click, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *sl = mk_label(sync, "Sync Now", &lv_font_montserrat_12, 0xFFFFFF);
-    lv_obj_center(sl);
+    s_search_btn = mk_btn(h, 540, 8, 136, 48, C_CTRL, 14, I_SEARCH "  חיפוש", &gd_font_20, search_click, NULL, NULL);
+    s_budget_btn = mk_btn(h, 352, 8, 180, 48, C_CTRL, 14, "", &gd_font_20, popup_open, (void *)0, &s_budget_l);
+    s_sort_btn = mk_btn(h, 178, 8, 166, 48, C_CTRL, 14, "", &gd_font_20, popup_open, (void *)1, &s_sort_l);
+    mk_btn(h, 8, 8, 162, 48, C_CTRL, 14, I_ZOOM "  הגדלה", &gd_font_20, zoom_click, NULL, &s_zoom_l);
 }
 
-static void build_tabs(lv_obj_t *scr)
+static void build_bar(void)
 {
-    s_tabs = mk_obj(scr);
-    lv_obj_set_pos(s_tabs, 0, TABS_Y);
-    lv_obj_set_size(s_tabs, GD_W, TABS_H);
-    lv_obj_set_style_pad_left(s_tabs, 16, 0);
-    lv_obj_set_style_pad_top(s_tabs, 9, 0);
+    static const int w[TAB_COUNT] = {120, 140, 112, 104, 126, 136, 112};
+    s_tabs = mk_obj(s_scr, 0, BAR_Y, GD_W, BAR_H);
+    lv_obj_set_style_pad_hor(s_tabs, 16, 0);
     lv_obj_set_style_pad_column(s_tabs, 8, 0);
+    lv_obj_set_style_base_dir(s_tabs, LV_BASE_DIR_RTL, 0);
     lv_obj_set_flex_flow(s_tabs, LV_FLEX_FLOW_ROW);
-
-    static const char *names[6] = {"ALL", "PS5", "PS4", "Switch", "Switch 2", "Xbox"};
-    static const int widths[6] = {96, 104, 104, 132, 140, 112};
-    for (int i = 0; i < 6; i++) {
-        s_tab_btn[i] = lv_button_create(s_tabs);
-        lv_obj_set_size(s_tab_btn[i], widths[i], 36);
-        lv_obj_set_style_radius(s_tab_btn[i], 18, 0);
-        lv_obj_set_style_shadow_width(s_tab_btn[i], 0, 0);
-        lv_obj_set_style_border_width(s_tab_btn[i], 1, 0);
-        lv_obj_set_style_bg_color(s_tab_btn[i], lv_color_hex(C_CARD), 0);
-        lv_obj_set_style_border_color(s_tab_btn[i], lv_color_hex(C_LINE), 0);
-        lv_obj_set_style_pad_all(s_tab_btn[i], 0, 0);
-        s_tab_lbl[i] = mk_label(s_tab_btn[i], names[i], &lv_font_montserrat_12, C_MUTED);
-        lv_obj_center(s_tab_lbl[i]);
-        lv_obj_add_event_cb(s_tab_btn[i], tab_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    for (int i = 0; i < TAB_COUNT; i++) {
+        int tab = i == 0 ? TAB_ALL : (i == 1 ? TAB_SALE : i - 2);
+        s_tab_btn[i] = mk_btn(s_tabs, 0, 0, w[i], BAR_H, C_CTRL, BAR_H / 2, "", &gd_font_20,
+                              tab_click, (void *)(intptr_t)tab, &s_tab_l[i]);
+        border(s_tab_btn[i], C_LINE, 2);
+        lv_obj_set_style_base_dir(s_tab_btn[i], LV_BASE_DIR_LTR, 0);
+        lv_obj_set_style_base_dir(s_tab_l[i], tab < 0 ? LV_BASE_DIR_RTL : LV_BASE_DIR_LTR, 0);
     }
-    style_tab(0, true);
 
-    lv_obj_t *in_stock = mk_obj(scr);
-    lv_obj_set_pos(in_stock, 856, 75);
-    lv_obj_set_size(in_stock, 152, 28);
-    lv_obj_set_style_radius(in_stock, 14, 0);
-    lv_obj_set_style_bg_color(in_stock, lv_color_hex(C_GREEN), 0);
-    lv_obj_set_style_bg_opa(in_stock, LV_OPA_20, 0);
-    lv_obj_set_style_border_width(in_stock, 1, 0);
-    lv_obj_set_style_border_color(in_stock, lv_color_hex(C_GREEN), 0);
-    lv_obj_set_style_border_opa(in_stock, LV_OPA_60, 0);
-    lv_obj_t *isl = mk_label(in_stock, "IN STOCK ONLY", &lv_font_montserrat_12, C_GREEN);
-    lv_obj_center(isl);
+    s_searchbar = mk_obj(s_scr, 0, BAR_Y, GD_W, BAR_H);
+    lv_obj_t *box = mk_obj(s_searchbar, 340, 0, 668, BAR_H);
+    lv_obj_add_flag(box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(box, query_click, LV_EVENT_CLICKED, NULL);
+    fill(box, C_CTRL, 14);
+    border(box, C_BLUE, 2);
+    lv_obj_align(mk_label(box, I_SEARCH, &gd_font_20, C_MUTED), LV_ALIGN_LEFT_MID, 16, 0);
+    s_query_l = mk_label(box, "", &gd_font_24, C_TEXT);
+    lv_obj_align(s_query_l, LV_ALIGN_LEFT_MID, 52, 0);
+    s_result_l = mk_label(box, "", &gd_font_16, C_MUTED);
+    lv_obj_set_style_base_dir(s_result_l, LV_BASE_DIR_RTL, 0);
+    lv_obj_align(s_result_l, LV_ALIGN_RIGHT_MID, -16, 0);
+    mk_btn(s_searchbar, 78, 0, 250, BAR_H, C_RED, 14, I_CLOSE "  סגירת החיפוש", &gd_font_20, search_close, NULL, NULL);
+    show(s_searchbar, false);
+}
+
+static void build_nav(void)
+{
+    s_up = mk_btn(s_scr, 8, GRID_Y, 62, 130, C_BLUE, 18, I_UP, &gd_font_24, page_click, (void *)-1, NULL);
+    s_down = mk_btn(s_scr, 8, GRID_Y + GRID_H - 130, 62, 130, C_BLUE, 18, I_DOWN, &gd_font_24, page_click, (void *)1, NULL);
+    s_page_l = mk_label(s_scr, "1", &gd_font_32, C_TEXT);
+    lv_obj_set_size(s_page_l, 70, 40);
+    lv_obj_set_pos(s_page_l, 4, 268);
+    lv_obj_set_style_text_align(s_page_l, LV_TEXT_ALIGN_CENTER, 0);
+    s_pages_l = mk_label(s_scr, "", &gd_font_16, C_MUTED);
+    lv_obj_set_size(s_pages_l, 74, 22);
+    lv_obj_set_pos(s_pages_l, 2, 308);
+    lv_obj_set_style_text_align(s_pages_l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_base_dir(s_pages_l, LV_BASE_DIR_RTL, 0);
+    s_track = mk_obj(s_scr, 36, 342, 6, 100);
+    fill(s_track, C_CTRL, 3);
+    s_thumb = mk_obj(s_track, 0, 0, 6, 20);
+    fill(s_thumb, C_BLUE, 3);
+}
+
+static void build_keyboard(void)
+{
+    s_kb = lv_buttonmatrix_create(s_scr);
+    lv_obj_remove_style_all(s_kb);
+    lv_buttonmatrix_set_map(s_kb, KB_MAP);
+    lv_obj_set_pos(s_kb, 0, KB_Y);
+    lv_obj_set_size(s_kb, GD_W, GD_H - KB_Y);
+    fill(s_kb, C_HEAD, 0);
+    lv_obj_set_style_pad_all(s_kb, 12, 0);
+    lv_obj_set_style_pad_gap(s_kb, 8, 0);
+    lv_obj_set_style_text_font(s_kb, &gd_font_24, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(s_kb, lv_color_hex(C_TEXT), LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(s_kb, lv_color_hex(0x223044), LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(s_kb, LV_OPA_COVER, LV_PART_ITEMS);
+    lv_obj_set_style_radius(s_kb, 12, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(s_kb, lv_color_hex(C_BLUE), LV_PART_ITEMS | LV_STATE_PRESSED);
+    // "show results" stands out
+    lv_buttonmatrix_set_button_ctrl(s_kb, 38, LV_BUTTONMATRIX_CTRL_CHECKED);
+    lv_obj_set_style_bg_color(s_kb, lv_color_hex(C_RED), LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_buttonmatrix_set_button_width(s_kb, 37, 2);
+    lv_buttonmatrix_set_button_width(s_kb, 38, 2);
+    lv_obj_add_event_cb(s_kb, kb_click, LV_EVENT_VALUE_CHANGED, NULL);
+    show(s_kb, false);
 }
 
 void gd_ui_init(void)
 {
     ESP_LOGI(TAG, "ui: start");
-    build_placeholder();
-    ESP_LOGI(TAG, "ui: placeholder");
-    s_desc_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_desc_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-    s_desc_dsc.header.w = GD_DESC_W;
-    s_desc_dsc.header.h = GD_DESC_H;
-    s_desc_dsc.header.stride = GD_DESC_W * 2;
-    s_desc_dsc.data_size = GD_DESC_BYTES;
-    s_desc_dsc.data = g_desc_buf;
+    s_card_px = (uint16_t *)heap_caps_malloc(CARD_POOL_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_over_px = (uint16_t *)heap_caps_malloc(OVER_POOL_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_desc_a8 = (uint8_t *)heap_caps_malloc(DESC_W * DESC_H + GD_DESC_W * GD_DESC_H,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_back_px = (uint16_t *)heap_caps_malloc(GD_W * 4 * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_card_px || !s_over_px || !s_back_px || !s_desc_a8) {
+        ESP_LOGE(TAG, "no PSRAM for cover buffers");
+    }
 
-    lv_obj_t *scr = lv_screen_active();
-    lv_obj_set_style_bg_color(scr, lv_color_hex(C_BG), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(scr, 0, 0);
+    s_scr = lv_screen_active();
+    lv_obj_remove_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(s_scr, 0, 0);
+    fill(s_scr, C_BG, 0);
+    lv_obj_add_event_cb(s_scr, swipe, LV_EVENT_GESTURE, NULL);
 
-    build_header(scr);
-    ESP_LOGI(TAG, "ui: header");
-    build_tabs(scr);
-    ESP_LOGI(TAG, "ui: tabs");
+    build_header();
+    build_bar();
+    s_grid = mk_obj(s_scr, GRID_X, GRID_Y, GRID_W, GRID_H);
+    build_nav();
+    s_empty = mk_obj(s_scr, GRID_X, GRID_Y, GRID_W, 150);
+    s_empty_l = mk_label(s_empty, "", &gd_font_24, C_MUTED);
+    lv_obj_set_style_base_dir(s_empty_l, LV_BASE_DIR_RTL, 0);
+    lv_obj_align(s_empty_l, LV_ALIGN_TOP_MID, 0, 24);
+    s_empty_btn = mk_btn(s_empty, (GRID_W - 240) / 2, 78, 240, 56, C_BLUE, 14, "הצגת כל המשחקים", &gd_font_20,
+           reset_filters, NULL, NULL);
+    build_keyboard();
+    build_staff();
+    build_welcome();
 
-    s_grid = mk_obj(scr);
-    lv_obj_add_flag(s_grid, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(s_grid, 0, GRID_Y);
-    lv_obj_set_size(s_grid, GRID_W, GRID_H);
-    lv_obj_set_style_pad_all(s_grid, 10, 0);
-    lv_obj_set_scroll_dir(s_grid, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_grid, LV_SCROLLBAR_MODE_ON);
-    lv_obj_set_style_width(s_grid, 6, LV_PART_SCROLLBAR);
-    lv_obj_set_style_bg_color(s_grid, lv_color_hex(0x334155), LV_PART_SCROLLBAR);
-    lv_obj_set_style_radius(s_grid, 3, LV_PART_SCROLLBAR);
-
-    s_up_btn = lv_button_create(scr);
-    lv_obj_set_size(s_up_btn, 50, 86);
-    lv_obj_set_pos(s_up_btn, 970, 132);
-    lv_obj_set_style_bg_color(s_up_btn, lv_color_hex(0x0070D1), 0);
-    lv_obj_set_style_bg_opa(s_up_btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(s_up_btn, 18, 0);
-    lv_obj_set_style_border_width(s_up_btn, 2, 0);
-    lv_obj_set_style_border_color(s_up_btn, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_shadow_width(s_up_btn, 0, 0);
-    lv_obj_set_style_bg_color(s_up_btn, lv_color_hex(0x003B73), LV_STATE_PRESSED);
-    lv_obj_add_event_cb(s_up_btn, scroll_up_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *ul = mk_label(s_up_btn, "^", &lv_font_montserrat_32, 0xFFFFFF);
-    lv_obj_center(ul);
-
-    s_down_btn = lv_button_create(scr);
-    lv_obj_set_size(s_down_btn, 50, 86);
-    lv_obj_set_pos(s_down_btn, 970, 444);
-    lv_obj_set_style_bg_color(s_down_btn, lv_color_hex(0x0070D1), 0);
-    lv_obj_set_style_bg_opa(s_down_btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(s_down_btn, 18, 0);
-    lv_obj_set_style_border_width(s_down_btn, 2, 0);
-    lv_obj_set_style_border_color(s_down_btn, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_shadow_width(s_down_btn, 0, 0);
-    lv_obj_set_style_bg_color(s_down_btn, lv_color_hex(0x003B73), LV_STATE_PRESSED);
-    lv_obj_add_event_cb(s_down_btn, scroll_down_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *dl = mk_label(s_down_btn, "v", &lv_font_montserrat_32, 0xFFFFFF);
-    lv_obj_center(dl);
-
-    s_empty = mk_label(scr, "Waiting for the catalog...", &lv_font_montserrat_18, C_MUTED);
-    lv_obj_set_pos(s_empty, 0, 330);
-    lv_obj_set_size(s_empty, GD_W, 30);
-    lv_obj_set_style_text_align(s_empty, LV_TEXT_ALIGN_CENTER, 0);
-
-    lv_obj_t *ftr = mk_obj(scr);
-    lv_obj_set_pos(ftr, 0, FOOTER_Y);
-    lv_obj_set_size(ftr, GD_W, 24);
-    lv_obj_set_style_bg_color(ftr, lv_color_hex(C_PANEL), 0);
-    lv_obj_set_style_bg_opa(ftr, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(ftr, 1, 0);
-    lv_obj_set_style_border_side(ftr, LV_BORDER_SIDE_TOP, 0);
-    lv_obj_set_style_border_color(ftr, lv_color_hex(0x1E293B), 0);
-    lv_obj_remove_flag(ftr, LV_OBJ_FLAG_CLICKABLE);
-
-    s_foot_left = mk_label(ftr, "In stock only", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_set_pos(s_foot_left, 16, 4);
-    lv_obj_set_size(s_foot_left, 560, 16);
-    s_foot_right = mk_label(ftr, "GameDeck IoT", &lv_font_montserrat_12, C_MUTED);
-    lv_obj_align(s_foot_right, LV_ALIGN_RIGHT_MID, -16, 0);
-
-    update_tabs();
-    ESP_LOGI(TAG, "ui: building cards");
-    rebuild_cards();
-    ESP_LOGI(TAG, "ui: cards done");
+    s_fill_timer = lv_timer_create(fill_step, 16, NULL);
+    build_slots();
+    apply_filters(false);
     lv_timer_create(ui_tick, 250, NULL);
     ESP_LOGI(TAG, "UI ready");
 }
@@ -1200,6 +1909,7 @@ void gd_ui_set_view_mode(int mode)
     if (!bsp_display_lock(1000)) {
         return;
     }
-    apply_view_mode((view_mode_t)mode);
+    lv_display_trigger_activity(NULL);
+    set_view((view_mode_t)mode);
     bsp_display_unlock();
 }

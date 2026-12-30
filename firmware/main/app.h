@@ -46,6 +46,8 @@ typedef struct {
     char sku[GD_SKU_LEN];
     gd_console_t console;
     int price;
+    int old_price;               // regular price while on sale, 0 otherwise
+    uint32_t sale_seen_ms;       // when the site last confirmed the sale
     bool in_stock;               // shown on screen: gd_stock_visible(&stock)
     gd_stock_t stock;
     bool found;                  // added from the site, not from the bundled catalog
