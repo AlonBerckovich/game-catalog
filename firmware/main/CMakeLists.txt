@@ -1,5 +1,5 @@
 ﻿idf_component_register(
-    SRCS "main.c" "ui.c" "net.c" "catalog.c" "store.c" "portal.c" "debug.c"
+    SRCS "main.c" "ui.c" "net.c" "catalog.c" "store.c" "stock.c" "portal.c" "debug.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp32_p4_s070_wba

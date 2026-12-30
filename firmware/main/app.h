@@ -6,6 +6,7 @@
 
 #include "esp_err.h"
 #include "lvgl.h"
+#include "stock.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -45,7 +46,9 @@ typedef struct {
     char sku[GD_SKU_LEN];
     gd_console_t console;
     int price;
-    bool in_stock;
+    bool in_stock;               // shown on screen: gd_stock_visible(&stock)
+    gd_stock_t stock;
+    uint32_t stock_checked_ms;   // last branch check since boot, 0 = none
     uint8_t *cover_data;
     lv_image_dsc_t cover;
     bool cover_loaded;
@@ -94,6 +97,8 @@ esp_err_t gd_store_read_catalog(char **out, size_t *out_len);
 esp_err_t gd_store_write_catalog(const char *data, size_t len);
 esp_err_t gd_store_load_etag(void);
 esp_err_t gd_store_save_etag(const char *etag);
+esp_err_t gd_store_save_stock(const gd_game_t *games, int n);
+void gd_store_load_stock(gd_game_t *games, int n);
 bool gd_store_load_cover(int32_t id, uint8_t *buf, size_t bytes);
 bool gd_store_save_cover(int32_t id, const uint8_t *buf, size_t bytes);
 

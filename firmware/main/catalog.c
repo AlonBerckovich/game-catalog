@@ -209,7 +209,6 @@ bool gd_catalog_install(const char *json, size_t len)
         return false;
     }
 
-    int counts[GD_CONSOLE_COUNT] = {0};
     int n = 0;
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, arr) {
@@ -235,7 +234,9 @@ bool gd_catalog_install(const char *json, size_t len)
         g->id = (int32_t)cJSON_GetNumberValue(jid);
         clean_title(g->title, cJSON_GetStringValue(jtitle), con);
         g->console = con;
-        g->in_stock = true;
+        // "stock":"in" here is only a snapshot from when the catalog was built.
+        // The game stays hidden until Branch 40 confirms it.
+        g->in_stock = false;
 
         cJSON *jsku = cJSON_GetObjectItemCaseSensitive(it, "sku");
         if (cJSON_IsString(jsku)) {
@@ -251,7 +252,6 @@ bool gd_catalog_install(const char *json, size_t len)
                 g->price = atoi(cJSON_GetStringValue(jpt));
             }
         }
-        counts[con]++;
         n++;
     }
 
@@ -275,7 +275,9 @@ bool gd_catalog_install(const char *json, size_t len)
     // Display order: cheapest first, then title.
     qsort(games, (size_t)n, sizeof(gd_game_t), price_cmp);
 
-    // carry cached artwork over by product id
+    gd_store_load_stock(games, n);
+
+    // carry cached artwork and live stock over by product id
     gd_game_t *old = g_games;
     int oldn = g_game_count;
     int covers = 0;
@@ -286,6 +288,8 @@ bool gd_catalog_install(const char *json, size_t len)
                 if (old[j].id != games[i].id) {
                     continue;
                 }
+                games[i].stock = old[j].stock;
+                games[i].stock_checked_ms = old[j].stock_checked_ms;
                 if (old[j].cover_loaded && old[j].cover_data) {
                     games[i].cover_data = old[j].cover_data;
                     games[i].cover = old[j].cover;
@@ -310,6 +314,16 @@ bool gd_catalog_install(const char *json, size_t len)
         }
     }
 
+    int counts[GD_CONSOLE_COUNT] = {0};
+    int in_stock = 0;
+    for (int i = 0; i < n; i++) {
+        games[i].in_stock = gd_stock_visible(&games[i].stock);
+        if (games[i].in_stock) {
+            counts[games[i].console]++;
+            in_stock++;
+        }
+    }
+
     cJSON *jv = cJSON_GetObjectItemCaseSensitive(root, "v");
     uint32_t version = cJSON_IsNumber(jv) ? (uint32_t)cJSON_GetNumberValue(jv) : g_catalog_version;
 
@@ -318,7 +332,7 @@ bool gd_catalog_install(const char *json, size_t len)
     }
     g_games = games;
     g_game_count = n;
-    g_in_stock_count = n;
+    g_in_stock_count = in_stock;
     memcpy(g_console_counts, counts, sizeof(counts));
     g_catalog_version = version;
     g_status.covers_total = n;
@@ -336,8 +350,8 @@ bool gd_catalog_install(const char *json, size_t len)
 
     g_ui_catalog_dirty = true;
     g_ui_covers_dirty = true;
-    ESP_LOGI(TAG, "catalog v%u: %d in stock (PS5 %d, PS4 %d, NS %d, NS2 %d, Xbox %d), covers %d, descs %d",
-             (unsigned)version, n, counts[0], counts[1], counts[2], counts[3], counts[4], covers, descs);
+    ESP_LOGI(TAG, "catalog v%u: %d games, %d confirmed in stock (PS5 %d, PS4 %d, NS %d, NS2 %d, Xbox %d), covers %d, descs %d",
+             (unsigned)version, n, in_stock, counts[0], counts[1], counts[2], counts[3], counts[4], covers, descs);
     return true;
 }
 

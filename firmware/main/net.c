@@ -1059,9 +1059,12 @@ static void prefetch_desc(void)
 // -----------------------------------------------------------------------------
 // Direct standalone BUG.co.il HTTPS sync (ZERO PC required)
 //   - Live regular + sale prices from the 4 console categories every 60 minutes
-//   - Live Holon Mall Branch 40 stock check (openBranchModal(40)) every 4.5s
+//   - A game is shown only after Branch 40 confirmed it (openBranchModal(40));
+//     one check every 4.5s
 //     (~13 req/min, safely below BUG's 20/min check-inventory rate limit)
 // -----------------------------------------------------------------------------
+
+static bool s_stock_dirty;
 
 static int direct_price_cmp(const void *a, const void *b)
 {
@@ -1219,6 +1222,22 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
             block_end = m + 6000;
         }
         if (pid > 0) {
+            // BUG reports pre-orders as available at the branch, so the badge
+            // has to override the stock check.
+            bool presale = gd_stock_has_presale_badge(m, block_end);
+            if (g_data_mutex) {
+                xSemaphoreTake(g_data_mutex, portMAX_DELAY);
+            }
+            gd_game_t *pg = find_game(pid);
+            if (pg && pg->stock.presale != presale) {
+                pg->stock.presale = presale;
+                pg->in_stock = gd_stock_visible(&pg->stock);
+                s_stock_dirty = true;
+            }
+            if (g_data_mutex) {
+                xSemaphoreGive(g_data_mutex);
+            }
+
             // Find <div class="price"> inside this product cube
             const char *pr = strstr(m, "class=\"price\"");
             if (!pr || pr >= block_end) {
@@ -1328,50 +1347,46 @@ static void do_direct_bug_sync(void)
     }
 }
 
-static int s_stock_cursor;
 static uint32_t s_next_stock_ms;
 static int s_stock_checked;
 static int s_stock_in;
 static int s_stock_out;
+static uint32_t s_stock_saved_ms;
+static bool s_stock_ui_pending;
+static int32_t s_stock_retry_pid;
+static int s_stock_retries;
+static uint32_t s_stock_ui_ms;
 
-// Returns: 1 = Holon Branch 40 IN STOCK, 0 = OUT OF STOCK, -2 = rate limited, -1 = unknown
-static int parse_holon_branch40(const char *html, int len)
+#define GD_STOCK_GAP_MS      4500u                  // ~13 req/min, under BUG's 20/min
+#define GD_STOCK_RECHECK_MS  (45u * 60u * 1000u)
+#define GD_STOCK_UI_MS       (60u * 1000u)
+#define GD_STOCK_SAVE_MS     (5u * 60u * 1000u)     // limits flash writes
+
+static void save_stock_if_due(uint32_t now, bool force)
 {
-    if (!html || len <= 0) {
-        return -2;
+    if (!s_stock_dirty || (!force && now - s_stock_saved_ms < GD_STOCK_SAVE_MS)) {
+        return;
     }
-    // BUG's 20/min check-inventory rate-limit message
-    if (strstr(html, "לא ניתן לבדוק מלאי") || strstr(html, "נסו שוב בעוד דקה")) {
-        return -2;
+    // Only net_task modifies g_games after boot, so reading it here is safe.
+    if (gd_store_save_stock(g_games, g_game_count) == ESP_OK) {
+        s_stock_dirty = false;
     }
-    if (strstr(html, "חסר זמנית במלאי") || strstr(html, "אזל מהמלאי")) {
-        return 0;
+    s_stock_saved_ms = now;
+}
+
+// Rebuilding the grid is the heaviest thing the UI does and it scrolls back to
+// the top, so stock changes are shown in batches rather than one by one.
+static void show_stock_if_due(uint32_t now, bool force)
+{
+    if (!s_stock_ui_pending ||
+        (!force && g_in_stock_count > 0 && now - s_stock_ui_ms < GD_STOCK_UI_MS)) {
+        return;
     }
-    if (!strstr(html, "branch-label")) {
-        return (len < 250) ? -2 : -1;
-    }
-    const char *b40 = strstr(html, "openBranchModal(40)");
-    if (!b40) {
-        b40 = strstr(html, "חולון - קניון חולון");
-    }
-    if (!b40) {
-        return -1;
-    }
-    const char *inv = strstr(b40, "data-inventory=");
-    if (!inv || (inv - b40) > 260) {
-        return -1;
-    }
-    inv += 15;
-    if (*inv == '\'' || *inv == '"') {
-        inv++;
-    }
-    if (*inv == '1') {
-        return 1;
-    }
-    if (*inv == '0') {
-        return 0;
-    }
-    return -1;
+    s_stock_ui_pending = false;
+    s_stock_ui_ms = now;
+    recompute_counts_and_sort(false);
+    g_ui_catalog_dirty = true;
+    g_ui_status_dirty = true;
 }
 
 static void poll_direct_holon_stock(uint32_t now)
@@ -1383,85 +1398,109 @@ static void poll_direct_holon_stock(uint32_t now)
         return;
     }
 
+    // Pick the game that waited longest. An index cursor is not enough: the
+    // price sync re-sorts the list and would make the sweep skip games.
     int32_t pid = 0;
     char title[64] = {0};
-    bool cur_in = true;
-    int found_idx = -1;
-
+    uint32_t oldest = 0;
     if (g_data_mutex) {
         xSemaphoreTake(g_data_mutex, portMAX_DELAY);
     }
-    while (s_stock_cursor < g_game_count) {
-        if (g_games[s_stock_cursor].id > 0) {
-            found_idx = s_stock_cursor;
-            pid = g_games[found_idx].id;
-            cur_in = g_games[found_idx].in_stock;
-            snprintf(title, sizeof(title), "%.60s", g_games[found_idx].title);
-            break;
+    for (int i = 0; i < g_game_count; i++) {
+        const gd_game_t *g = &g_games[i];
+        if (g->id <= 0) {
+            continue;   // not on the site, so its stock can never be confirmed
         }
-        s_stock_cursor++;
+        uint32_t age = g->stock_checked_ms ? now - g->stock_checked_ms : UINT32_MAX;
+        if (age >= GD_STOCK_RECHECK_MS && age > oldest) {
+            oldest = age;
+            pid = g->id;
+            snprintf(title, sizeof(title), "%.60s", g->title);
+            if (age == UINT32_MAX) {
+                break;
+            }
+        }
     }
     if (g_data_mutex) {
         xSemaphoreGive(g_data_mutex);
     }
 
-    if (found_idx < 0) {
-        ESP_LOGI(TAG, "Holon #40 live stock sweep done: checked=%d in=%d out=%d (next sweep in 30m)",
-                 s_stock_checked, s_stock_in, s_stock_out);
-        s_stock_cursor = 0;
-        s_stock_checked = 0;
-        s_stock_in = 0;
-        s_stock_out = 0;
-        s_next_stock_ms = now + 30u * 60u * 1000u;
+    if (pid == 0) {
+        if (s_stock_checked > 0) {
+            ESP_LOGI(TAG, "Holon #40 live stock sweep done: checked=%d in=%d out=%d unknown=%d",
+                     s_stock_checked, s_stock_in, s_stock_out,
+                     s_stock_checked - s_stock_in - s_stock_out);
+            s_stock_checked = 0;
+            s_stock_in = 0;
+            s_stock_out = 0;
+            show_stock_if_due(now, true);
+            save_stock_if_due(now, true);
+        }
+        s_next_stock_ms = now + GD_STOCK_GAP_MS;
         return;
     }
 
     char url[128];
     snprintf(url, sizeof(url), "https://www.bug.co.il/product/check-inventory?productId=%ld", (long)pid);
     int n = bug_https_get(url, s_inv_buf, GD_INV_BUF_SIZE, 12000);
-    int st = parse_holon_branch40(s_inv_buf, n);
-    if (st == -2) {
+    gd_inv_result_t r = gd_stock_parse_branch40(s_inv_buf, n);
+    if (r == GD_INV_RATE_LIMITED && pid == s_stock_retry_pid && ++s_stock_retries >= 3) {
+        r = GD_INV_UNKNOWN;     // one broken product must not block the rest
+    }
+    if (r == GD_INV_RATE_LIMITED) {
+        if (pid != s_stock_retry_pid) {
+            s_stock_retry_pid = pid;
+            s_stock_retries = 0;
+        }
         ESP_LOGW(TAG, "Holon #40 check-inventory rate limit on %ld; backing off 65s", (long)pid);
         s_next_stock_ms = gd_now_ms() + 65000;
         return;
     }
+    s_next_stock_ms = gd_now_ms() + GD_STOCK_GAP_MS;
+    s_stock_retry_pid = 0;
 
-    s_stock_cursor++;
-    s_next_stock_ms = gd_now_ms() + 4500;
+    s_stock_checked++;
+    if (r == GD_INV_IN) {
+        s_stock_in++;
+    } else if (r == GD_INV_OUT) {
+        s_stock_out++;
+    } else {
+        ESP_LOGW(TAG, "Holon #40 no usable stock answer for '%s' (%ld), %d B", title, (long)pid, n);
+    }
+    if (r != GD_INV_UNKNOWN && !g_status.server_online) {
+        g_status.server_online = true;
+        g_ui_status_dirty = true;
+    }
 
-    if (st == 0 || st == 1) {
-        s_stock_checked++;
-        if (st == 1) {
-            s_stock_in++;
-        } else {
-            s_stock_out++;
-        }
-        if (!g_status.server_online) {
-            g_status.server_online = true;
-            g_ui_status_dirty = true;
-        }
-        bool new_in = (st == 1);
-        if (new_in != cur_in) {
-            if (g_data_mutex) {
-                xSemaphoreTake(g_data_mutex, portMAX_DELAY);
-            }
-            gd_game_t *g = find_game(pid);
-            if (g) {
-                g->in_stock = new_in;
-            }
-            if (g_data_mutex) {
-                xSemaphoreGive(g_data_mutex);
-            }
-            recompute_counts_and_sort(false);
-            g_ui_catalog_dirty = true;
-            g_ui_status_dirty = true;
-            ESP_LOGI(TAG, "Holon #40 stock change: '%s' (%ld) -> %s (in_stock=%d)",
-                     title, (long)pid, new_in ? "IN STOCK" : "SOLD OUT", g_in_stock_count);
-        } else if ((s_stock_checked % 15) == 0) {
-            ESP_LOGI(TAG, "Holon #40 live stock progress: checked=%d in=%d out=%d",
-                     s_stock_checked, s_stock_in, s_stock_out);
+    bool changed = false;
+    bool visible = false;
+    if (g_data_mutex) {
+        xSemaphoreTake(g_data_mutex, portMAX_DELAY);
+    }
+    gd_game_t *g = find_game(pid);
+    if (g) {
+        gd_stock_t before = g->stock;
+        changed = gd_stock_apply(&g->stock, r);
+        visible = gd_stock_visible(&g->stock);
+        g->in_stock = visible;
+        g->stock_checked_ms = gd_now_ms() | 1u;   // never 0, which means "not checked"
+        if (before.state != g->stock.state || before.misses != g->stock.misses) {
+            s_stock_dirty = true;
         }
     }
+    if (g_data_mutex) {
+        xSemaphoreGive(g_data_mutex);
+    }
+    if (changed) {
+        s_stock_ui_pending = true;
+        ESP_LOGI(TAG, "Holon #40 stock change: '%s' (%ld) -> %s",
+                 title, (long)pid, visible ? "SHOWN" : "HIDDEN");
+    } else if ((s_stock_checked % 15) == 0) {
+        ESP_LOGI(TAG, "Holon #40 live stock progress: checked=%d in=%d out=%d",
+                 s_stock_checked, s_stock_in, s_stock_out);
+    }
+    show_stock_if_due(gd_now_ms(), false);
+    save_stock_if_due(gd_now_ms(), false);
 }
 
 static void net_task(void *arg)
