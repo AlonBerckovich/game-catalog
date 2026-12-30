@@ -286,6 +286,9 @@ bool gd_catalog_install(const char *json, size_t len)
                 if (old[j].id != games[i].id) {
                     continue;
                 }
+                if (old[j].price == games[i].price) {
+                    games[i].old_price = old[j].old_price;
+                }
                 if (old[j].cover_loaded && old[j].cover_data) {
                     games[i].cover_data = old[j].cover_data;
                     games[i].cover = old[j].cover;

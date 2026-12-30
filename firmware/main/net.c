@@ -1239,12 +1239,23 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
                     if (gt && gt < pr_end) {
                         int price = parse_int_price(gt + 1, pr_end);
                         if (price > 0 && price < 50000) {
+                            // Sale cards are <del>regular</del><span>sale</span>
+                            int regular = 0;
+                            const char *del = strstr(pr, "<del");
+                            if (del && del < pr_end) {
+                                const char *dgt = strchr(del, '>');
+                                const char *dend = strstr(del, "</del>");
+                                if (dgt && dend && dgt < dend && dend < pr_end) {
+                                    regular = parse_int_price(dgt + 1, dend);
+                                }
+                            }
                             if (g_data_mutex) {
                                 xSemaphoreTake(g_data_mutex, portMAX_DELAY);
                             }
                             gd_game_t *g = find_game(pid);
                             if (g) {
                                 (*matched_out)++;
+                                g->old_price = regular > price ? regular : 0;
                                 if (g->price != price) {
                                     ESP_LOGI(TAG, "live price %ld '%s': %d -> %d ILS",
                                              (long)pid, g->title, g->price, price);

@@ -45,6 +45,7 @@ typedef struct {
     char sku[GD_SKU_LEN];
     gd_console_t console;
     int price;
+    int old_price;               // regular price while on sale, 0 otherwise
     bool in_stock;
     uint8_t *cover_data;
     lv_image_dsc_t cover;
