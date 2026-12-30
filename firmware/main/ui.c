@@ -112,7 +112,9 @@ static char s_query[24];
 static bool s_search_open;      // search bar replaces the tabs
 static bool s_kb_open;          // keyboard covers the two lower rows
 static int s_page;
-static int32_t s_list[GD_MAX_GAMES];    // ids, so a background re-sort is harmless
+// Tables live in PSRAM: only ~116 KB of internal RAM exist until the scheduler
+// runs, and ESP-Hosted takes nearly all of it. A few KB of statics stop the boot.
+static int32_t *s_list;         // GD_MAX_GAMES ids, so a background re-sort is harmless
 static int s_list_n;
 
 // ---- baked cover -------------------------------------------------------------
@@ -128,7 +130,7 @@ typedef struct {
     bool has_cover;
 } slot_t;
 
-static slot_t s_slot[MAX_SLOTS];
+static slot_t *s_slot;          // MAX_SLOTS
 static uint16_t *s_card_px;     // shared by the cards of the current view
 static uint16_t *s_over_px;     // shared by details / welcome (never both)
 static uint16_t *s_back_px;     // four gradient rows, tiled behind the details
@@ -139,7 +141,7 @@ static uint16_t *s_back_px;     // four gradient rows, tiled behind the details
 static lv_obj_t *s_scr, *s_grid, *s_tabs, *s_searchbar, *s_query_l, *s_result_l;
 static lv_obj_t *s_kb, *s_empty, *s_empty_l, *s_empty_btn;
 static lv_obj_t *s_tab_btn[TAB_COUNT], *s_tab_l[TAB_COUNT];
-static lv_obj_t *s_dot, *s_fresh_l;
+static lv_obj_t *s_dot, *s_fresh_l, *s_warn;
 static lv_obj_t *s_budget_btn, *s_budget_l, *s_sort_btn, *s_sort_l, *s_zoom_l, *s_search_btn;
 static lv_obj_t *s_up, *s_down, *s_page_l, *s_pages_l, *s_track, *s_thumb;
 static lv_obj_t *s_popup;
@@ -169,7 +171,8 @@ static uint32_t s_wel_at;
 #define TOP_N 5
 #define VIEWS_MAX 64
 #define MISS_MAX 5
-static struct { int32_t id; int n; } s_views[VIEWS_MAX];
+typedef struct { int32_t id; int n; } view_count_t;
+static view_count_t *s_views;   // VIEWS_MAX
 static struct { char q[24]; int n; } s_miss[MISS_MAX];
 static int s_visits, s_opened, s_searches;
 static lv_obj_t *s_staff, *s_staff_l, *s_stat_l[4], *s_top_l[TOP_N], *s_top_bar[TOP_N], *s_top_n[TOP_N], *s_miss_l[MISS_MAX];
@@ -561,7 +564,7 @@ static void build_slots(void)
 {
     const layout_t *L = &LAYOUTS[s_view];
     lv_obj_clean(s_grid);
-    memset(s_slot, 0, sizeof(s_slot));
+    memset(s_slot, 0, MAX_SLOTS * sizeof(slot_t));
     for (int i = 0; i < L->cols * L->rows; i++) {
         slot_t *s = &s_slot[i];
         // RTL: the first card is the top-right one
@@ -1184,7 +1187,10 @@ static void update_detail_stock(void)
         return;
     }
     unsigned ago = g.stock_checked_ms ? (unsigned)((gd_now_ms() - g.stock_checked_ms) / 60000) : 0;
-    if (!g.in_stock) {
+    bool sure = !g_unverified || gd_stock_visible(&g.stock);
+    if (g.in_stock && !sure) {
+        snprintf(t, sizeof(t), "המלאי והמחיר לא אומתו, שאלו עובד");
+    } else if (!g.in_stock) {
         snprintf(t, sizeof(t), "אזל כרגע מהמלאי בסניף חולון");
     } else if (g.stock_checked_ms && ago < 2) {
         snprintf(t, sizeof(t), "במלאי בסניף חולון, נבדק עכשיו");
@@ -1195,7 +1201,7 @@ static void update_detail_stock(void)
     }
     if (strcmp(lv_label_get_text(s_detail_stock), t) != 0) {
         lv_label_set_text(s_detail_stock, t);
-        lv_obj_set_style_text_color(s_detail_stock, lv_color_hex(g.in_stock ? C_GREEN : C_AMBER), 0);
+        lv_obj_set_style_text_color(s_detail_stock, lv_color_hex(g.in_stock && sure ? C_GREEN : C_AMBER), 0);
     }
 }
 
@@ -1415,7 +1421,12 @@ static void welcome_fill(void)
         }
         px = px ? px + WEL_SIZE[i] * WEL_SIZE[i] : NULL;
     }
-    lv_label_set_text_fmt(s_wel_count, "%d משחקים במלאי בסניף", g_in_stock_count);
+    if (g_unverified) {
+        lv_label_set_text(s_wel_count, "המלאי והמחירים לא אומתו");
+    } else {
+        lv_label_set_text_fmt(s_wel_count, "%d משחקים במלאי בסניף", g_in_stock_count);
+    }
+    lv_obj_set_style_text_color(s_wel_count, lv_color_hex(g_unverified ? C_AMBER : C_MUTED), 0);
     s_wel_at = lv_tick_get();
 }
 
@@ -1697,6 +1708,7 @@ static void update_status(void)
         lv_obj_set_style_bg_color(s_dot, lv_color_hex(col), 0);
     }
     set_text(s_fresh_l, t);
+    show(s_warn, g_unverified);
     staff_update();
 }
 
@@ -1766,6 +1778,12 @@ static void build_header(void)
     s_dot = mk_obj(h, 914, 44, 9, 9);
     fill(s_dot, C_MUTED, 5);
     s_fresh_l = mk_text(h, 684, 38, 222, 20, "", &gd_font_14, C_MUTED, true);
+
+    s_warn = mk_obj(h, 684, 6, 244, 52);
+    fill(s_warn, C_AMBER, 12);
+    mk_text(s_warn, 8, 3, 228, 26, "מלאי ומחיר לא אומתו", &gd_font_20, C_INK, true);
+    mk_text(s_warn, 8, 29, 228, 20, "בדקו עם עובד הסניף", &gd_font_16, C_INK, true);
+    show(s_warn, false);
 
     s_search_btn = mk_btn(h, 540, 8, 136, 48, C_CTRL, 14, I_SEARCH "  חיפוש", &gd_font_20, search_click, NULL, NULL);
     s_budget_btn = mk_btn(h, 352, 8, 180, 48, C_CTRL, 14, "", &gd_font_20, popup_open, (void *)0, &s_budget_l);
@@ -1853,6 +1871,13 @@ static void build_keyboard(void)
 void gd_ui_init(void)
 {
     ESP_LOGI(TAG, "ui: start");
+    s_list = (int32_t *)heap_caps_calloc(GD_MAX_GAMES, sizeof(int32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_slot = (slot_t *)heap_caps_calloc(MAX_SLOTS, sizeof(slot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_views = (view_count_t *)heap_caps_calloc(VIEWS_MAX, sizeof(view_count_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_list || !s_slot || !s_views) {
+        ESP_LOGE(TAG, "no PSRAM for the UI tables");
+        return;
+    }
     s_card_px = (uint16_t *)heap_caps_malloc(CARD_POOL_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_over_px = (uint16_t *)heap_caps_malloc(OVER_POOL_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_desc_a8 = (uint8_t *)heap_caps_malloc(DESC_W * DESC_H + GD_DESC_W * GD_DESC_H,

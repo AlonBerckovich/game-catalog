@@ -19,6 +19,9 @@ CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+# Before the scheduler starts, only ~116 KB of internal RAM can be allocated and
+# ESP-Hosted uses nearly all of it. Keep static data small, and keep this on.
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
 CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
 
