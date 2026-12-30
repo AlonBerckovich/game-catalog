@@ -29,6 +29,8 @@ Rather than deploying an expensive tablet, Windows mini-PC, or cloud subscriptio
 - **Instant Cold-Boot & Offline Resilience:** Boots straight to the full 206-game catalog, 206 cover images (SPIFFS), and 206 Hebrew descriptions (Flash RLE blob) in ~14 seconds — even if Wi-Fi is temporarily offline.
 - **Live Pricing & Promotions:** Scrapes all 4 console categories (17+ paginated HTTPS pages) directly on the MCU every 60 minutes (and on-demand via **Sync Now**), updating sale prices and automatically reverting them when promotions end.
 - **Live Store-Branch Stock Verification:** Politely checks `check-inventory` strictly for **Branch 40 (Holon Mall)** in the background (~13 req/min, respecting the site's 20 req/min rate limit with automatic 65 s backoff), hiding sold-out titles and restoring restocked ones live.
+- **New Games Join by Themselves:** The hourly price sync also adds games that are on bug.co.il but not in the bundled catalog, up to 512 titles. They appear once Branch 40 confirms them. They have no cover or Hebrew description yet, because the image CDN blocks automated downloads.
+- **Nothing Unconfirmed on Screen:** The bundled catalog is only a list of candidates. A game appears after Branch 40 confirms it, pre-orders stay hidden, and the last confirmed stock is saved to flash so a reboot starts from it. The very first boot fills up over ~15 minutes. Titles that are not on bug.co.il cannot be checked, so they stay hidden.
 - **Built-In Accessibility (`3x3` / `2x3` / `2x2`):** Dedicated header toggle enlarges covers, typography, and prices for visually impaired shoppers, with an automatic **2-minute inactivity reset** back to `3x3` between customers.
 
 ---

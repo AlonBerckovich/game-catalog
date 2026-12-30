@@ -16,6 +16,28 @@ static bool s_mounted;
 #define CATALOG_PATH "/spiffs/catalog.json"
 #define CATALOG_TMP  "/spiffs/catalog.tmp"
 #define ETAG_PATH    "/spiffs/catalog.etag"
+#define STOCK_PATH   "/spiffs/stock.bin"
+#define STOCK_TMP    "/spiffs/stock.tmp"
+#define FOUND_PATH   "/spiffs/found.bin"
+#define FOUND_TMP    "/spiffs/found.tmp"
+#define FOUND_MAGIC  0x31464447u   // "GDF1"
+#define STOCK_MAGIC  0x31534447u   // "GDS1"
+
+typedef struct {
+    int32_t id;
+    uint8_t state;
+    uint8_t misses;
+    uint8_t presale;
+    uint8_t unlisted;
+    int32_t price;      // last price read from the site
+} stock_rec_t;
+
+typedef struct {
+    int32_t id;
+    int32_t price;
+    int32_t console;
+    char title[GD_TITLE_LEN];
+} found_rec_t;
 
 esp_err_t gd_store_init(void)
 {
@@ -134,6 +156,141 @@ esp_err_t gd_store_save_etag(const char *etag)
     fwrite(etag, 1, strlen(etag), f);
     fclose(f);
     return ESP_OK;
+}
+
+// The last confirmed branch stock and site price survive a reboot, so the kiosk neither shows
+// unchecked games nor starts empty while the first sweep runs.
+esp_err_t gd_store_save_stock(const gd_game_t *games, int n)
+{
+    if (!games || n <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    FILE *f = fopen(STOCK_TMP, "wb");
+    if (!f) {
+        return ESP_FAIL;
+    }
+    uint32_t hdr[2] = {STOCK_MAGIC, (uint32_t)n};
+    bool ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
+    for (int i = 0; ok && i < n; i++) {
+        stock_rec_t r = {
+            .id = games[i].id,
+            .state = games[i].stock.state,
+            .misses = games[i].stock.misses,
+            .presale = games[i].stock.presale ? 1 : 0,
+            .unlisted = games[i].stock.unlisted,
+            .price = games[i].price,
+        };
+        ok = fwrite(&r, sizeof(r), 1, f) == 1;
+    }
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        remove(STOCK_TMP);
+        return ESP_FAIL;
+    }
+    remove(STOCK_PATH);
+    if (rename(STOCK_TMP, STOCK_PATH) != 0) {
+        remove(STOCK_TMP);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+void gd_store_load_stock(gd_game_t *games, int n)
+{
+    FILE *f = fopen(STOCK_PATH, "rb");
+    if (!f) {
+        return;
+    }
+    uint32_t hdr[2] = {0};
+    if (fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == STOCK_MAGIC && hdr[1] <= GD_MAX_GAMES) {
+        stock_rec_t r;
+        for (uint32_t k = 0; k < hdr[1] && fread(&r, sizeof(r), 1, f) == 1; k++) {
+            if (r.state > GD_STOCK_OUT) {
+                continue;
+            }
+            for (int i = 0; i < n; i++) {
+                if (games[i].id == r.id) {
+                    games[i].stock.state = r.state;
+                    games[i].stock.misses = r.misses;
+                    games[i].stock.presale = r.presale != 0;
+                    games[i].stock.unlisted = r.unlisted;
+                    if (r.price > 0) {
+                        games[i].price = r.price;   // newer than the bundled one
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    fclose(f);
+}
+
+// Games found on the site since the catalog was bundled. One that left the site
+// and is not in stock is dropped here, so the list cannot grow forever.
+esp_err_t gd_store_save_found(const gd_game_t *games, int n)
+{
+    FILE *f = fopen(FOUND_TMP, "wb");
+    if (!f) {
+        return ESP_FAIL;
+    }
+    uint32_t magic = FOUND_MAGIC;
+    bool ok = fwrite(&magic, sizeof(magic), 1, f) == 1;
+    for (int i = 0; ok && i < n; i++) {
+        const gd_game_t *g = &games[i];
+        if (!g->found || (!g->on_site && !g->in_stock)) {
+            continue;
+        }
+        found_rec_t r = {.id = g->id, .price = g->price, .console = g->console};
+        memcpy(r.title, g->title, sizeof(r.title));
+        ok = fwrite(&r, sizeof(r), 1, f) == 1;
+    }
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        remove(FOUND_TMP);
+        return ESP_FAIL;
+    }
+    remove(FOUND_PATH);
+    if (rename(FOUND_TMP, FOUND_PATH) != 0) {
+        remove(FOUND_TMP);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+// Appends the saved games to games[0..n) and returns the new count.
+int gd_store_load_found(gd_game_t *games, int n, int max)
+{
+    FILE *f = fopen(FOUND_PATH, "rb");
+    if (!f) {
+        return n;
+    }
+    uint32_t magic = 0;
+    if (fread(&magic, sizeof(magic), 1, f) == 1 && magic == FOUND_MAGIC) {
+        found_rec_t r;
+        while (n < max && fread(&r, sizeof(r), 1, f) == 1) {
+            bool known = r.id <= 0 || r.console < 0 || r.console >= GD_CONSOLE_COUNT;
+            for (int i = 0; !known && i < n; i++) {
+                known = games[i].id == r.id;
+            }
+            if (known) {
+                continue;
+            }
+            gd_game_t *g = &games[n++];
+            memset(g, 0, sizeof(*g));
+            g->id = r.id;
+            g->price = r.price;
+            g->console = (gd_console_t)r.console;
+            memcpy(g->title, r.title, sizeof(g->title));
+            g->title[sizeof(g->title) - 1] = 0;
+            g->found = true;
+        }
+    }
+    fclose(f);
+    return n;
 }
 
 static void cover_path(int32_t id, char *out, size_t n)
