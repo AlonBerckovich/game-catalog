@@ -28,7 +28,8 @@ typedef struct {
     uint8_t state;
     uint8_t misses;
     uint8_t presale;
-    uint8_t reserved;
+    uint8_t unlisted;
+    int32_t price;      // last price read from the site
 } stock_rec_t;
 
 typedef struct {
@@ -157,7 +158,7 @@ esp_err_t gd_store_save_etag(const char *etag)
     return ESP_OK;
 }
 
-// The last confirmed branch stock survives a reboot, so the kiosk neither shows
+// The last confirmed branch stock and site price survive a reboot, so the kiosk neither shows
 // unchecked games nor starts empty while the first sweep runs.
 esp_err_t gd_store_save_stock(const gd_game_t *games, int n)
 {
@@ -176,6 +177,8 @@ esp_err_t gd_store_save_stock(const gd_game_t *games, int n)
             .state = games[i].stock.state,
             .misses = games[i].stock.misses,
             .presale = games[i].stock.presale ? 1 : 0,
+            .unlisted = games[i].stock.unlisted,
+            .price = games[i].price,
         };
         ok = fwrite(&r, sizeof(r), 1, f) == 1;
     }
@@ -212,6 +215,10 @@ void gd_store_load_stock(gd_game_t *games, int n)
                     games[i].stock.state = r.state;
                     games[i].stock.misses = r.misses;
                     games[i].stock.presale = r.presale != 0;
+                    games[i].stock.unlisted = r.unlisted;
+                    if (r.price > 0) {
+                        games[i].price = r.price;   // newer than the bundled one
+                    }
                     break;
                 }
             }

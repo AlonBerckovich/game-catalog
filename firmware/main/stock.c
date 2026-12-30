@@ -5,7 +5,7 @@
 
 bool gd_stock_visible(const gd_stock_t *s)
 {
-    return s->state == GD_STOCK_IN && !s->presale;
+    return s->state == GD_STOCK_IN && !s->presale && s->unlisted < GD_STOCK_MAX_UNLISTED;
 }
 
 bool gd_stock_apply(gd_stock_t *s, gd_inv_result_t r)

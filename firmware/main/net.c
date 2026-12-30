@@ -1301,6 +1301,7 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
                                              (long)pid, g->title, g->price, price);
                                     g->price = price;
                                     s_found_dirty |= g->found;
+                                    s_stock_dirty = true;
                                     (*changed_out)++;
                                 }
                             } else if (price <= GD_SITE_MAX_PRICE) {
@@ -1315,6 +1316,52 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
             }
         }
         p = next_m ? next_m : end;
+    }
+}
+
+static uint32_t s_stock_saved_ms;
+
+#define GD_STOCK_SAVE_MS     (5u * 60u * 1000u)     // limits flash writes
+static void save_stock_if_due(uint32_t now, bool force)
+{
+    if (!s_stock_dirty || (!force && now - s_stock_saved_ms < GD_STOCK_SAVE_MS)) {
+        return;
+    }
+    // Only net_task modifies g_games after boot, so reading it here is safe.
+    if (gd_store_save_stock(g_games, g_game_count) == ESP_OK) {
+        s_stock_dirty = false;
+    }
+    s_stock_saved_ms = now;
+}
+
+// bug_https_get returns what it has when the connection stalls, so a page only
+// counts as read when its end arrived.
+static bool page_complete(const char *html, int len)
+{
+    return strstr(html + (len > 256 ? len - 256 : 0), "</html>") != NULL;
+}
+
+// Counts how often each game was missing from the site, after a complete sync.
+static void update_listing(void)
+{
+    if (g_data_mutex) {
+        xSemaphoreTake(g_data_mutex, portMAX_DELAY);
+    }
+    for (int i = 0; i < g_game_count; i++) {
+        gd_game_t *g = &g_games[i];
+        uint8_t unlisted = 0;
+        if (!g->on_site) {
+            unlisted = g->stock.unlisted < GD_STOCK_MAX_UNLISTED ? g->stock.unlisted + 1
+                                                                 : GD_STOCK_MAX_UNLISTED;
+        }
+        if (unlisted != g->stock.unlisted) {
+            g->stock.unlisted = unlisted;
+            g->in_stock = gd_stock_visible(&g->stock);
+            s_stock_dirty = true;
+        }
+    }
+    if (g_data_mutex) {
+        xSemaphoreGive(g_data_mutex);
     }
 }
 
@@ -1348,6 +1395,7 @@ static void do_direct_bug_sync(void)
             continue;
         }
         pages_ok++;
+        pages_failed += page_complete(s_catalog_buf, n) ? 0 : 1;
         int last_page = parse_bug_max_page(s_catalog_buf);
         if (last_page > 10) {
             last_page = 10;
@@ -1363,6 +1411,7 @@ static void do_direct_bug_sync(void)
             int pn = bug_https_get(url, s_catalog_buf, GD_HTML_BUF_SIZE, 20000);
             if (pn > 0) {
                 pages_ok++;
+                pages_failed += page_complete(s_catalog_buf, pn) ? 0 : 1;
                 parse_bug_category_prices(s_catalog_buf, pn, &matched, &changed);
             } else {
                 pages_failed++;
@@ -1373,6 +1422,9 @@ static void do_direct_bug_sync(void)
 
     g_status.syncing = false;
     if (pages_ok > 0 && matched >= 20) {
+        if (pages_failed == 0) {
+            update_listing();
+        }
         recompute_counts_and_sort(true);
         // After a partial sync, "not on the site" only means "not read", so
         // saving then would drop games by mistake.
@@ -1380,6 +1432,7 @@ static void do_direct_bug_sync(void)
             gd_store_save_found(g_games, g_game_count) == ESP_OK) {
             s_found_dirty = false;
         }
+        save_stock_if_due(gd_now_ms(), true);
         g_status.server_online = true;
         g_status.last_sync_ms = gd_now_ms();
         s_sync_retry_at = 0;
@@ -1399,7 +1452,6 @@ static uint32_t s_next_stock_ms;
 static int s_stock_checked;
 static int s_stock_in;
 static int s_stock_out;
-static uint32_t s_stock_saved_ms;
 static bool s_stock_ui_pending;
 static int32_t s_stock_retry_pid;
 static int s_stock_retries;
@@ -1410,19 +1462,6 @@ static uint32_t s_stock_ui_ms;
 #define GD_STOCK_RECHECK_OUT_MS (90u * 60u * 1000u) // sold out changes rarely
 #define GD_STOCK_FIRST_MS    (60u * 1000u)
 #define GD_STOCK_UI_MS       (60u * 1000u)
-#define GD_STOCK_SAVE_MS     (5u * 60u * 1000u)     // limits flash writes
-
-static void save_stock_if_due(uint32_t now, bool force)
-{
-    if (!s_stock_dirty || (!force && now - s_stock_saved_ms < GD_STOCK_SAVE_MS)) {
-        return;
-    }
-    // Only net_task modifies g_games after boot, so reading it here is safe.
-    if (gd_store_save_stock(g_games, g_game_count) == ESP_OK) {
-        s_stock_dirty = false;
-    }
-    s_stock_saved_ms = now;
-}
 
 // Rebuilding the grid is the heaviest thing the UI does and it scrolls back to
 // the top, so stock changes are shown in batches rather than one by one.

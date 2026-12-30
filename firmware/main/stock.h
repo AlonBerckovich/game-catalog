@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #define GD_STOCK_MAX_MISSES 3
+#define GD_STOCK_MAX_UNLISTED 2
 
 typedef enum {
     GD_STOCK_UNKNOWN = 0,   // never confirmed by the branch check
@@ -25,9 +26,11 @@ typedef struct {
     uint8_t state;      // gd_stock_state_t
     uint8_t misses;     // consecutive GD_INV_UNKNOWN answers
     bool presale;       // site badge: pre-order, so not on the shelf yet
+    uint8_t unlisted;   // complete price syncs in a row that did not list it
 } gd_stock_t;
 
-// A game is shown only when Branch 40 confirmed it and it is not a pre-order.
+// A game is shown only when Branch 40 confirmed it, it is not a pre-order, and
+// the site still lists it, because otherwise its price cannot be verified.
 bool gd_stock_visible(const gd_stock_t *s);
 
 // Applies one inventory answer. Returns true when the visibility changed.

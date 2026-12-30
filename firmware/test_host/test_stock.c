@@ -33,6 +33,11 @@ int main(void)
     s.presale = true;
     assert(!gd_stock_visible(&s));                           // pre-order beats branch stock
     s.presale = false;
+    s.unlisted = 1;
+    assert(gd_stock_visible(&s));                            // one miss can be a paging glitch
+    s.unlisted = GD_STOCK_MAX_UNLISTED;
+    assert(!gd_stock_visible(&s));                           // off the site: price unverifiable
+    s.unlisted = 0;
     assert(gd_stock_apply(&s, GD_INV_OUT) && !gd_stock_visible(&s));
 
     assert(badge("<img src='a' alt=\"מכירה מוקדמת\">"));
