@@ -6,7 +6,8 @@
 //   - Covers are scaled, faded and corner-masked ONCE into RGB565 buffers when a
 //     page is filled, so drawing a frame is a plain blit: no image transforms,
 //     no opacity layers, no shadows.
-//   - Nothing animates. The welcome screen changes one step every 4 seconds.
+//   - A new page fills one card per frame, which spreads the work and reads as a
+//     soft cascade. Nothing else animates; the welcome screen steps every 4 s.
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -73,6 +74,9 @@ static const char *TAG = "gd-ui";
 #define MAX_COVER   280
 #define IDLE_RESET_MS   120000u
 #define WELCOME_STEP_MS 4000u
+// Prices sync every 60 minutes. A discount the site has not confirmed for two
+// rounds is no longer shown as one.
+#define SALE_FRESH_MS   (130u * 60u * 1000u)
 
 typedef enum { VIEW_3X3 = 0, VIEW_2X3, VIEW_2X2, VIEW_MODE_COUNT } view_mode_t;
 
@@ -138,7 +142,7 @@ static lv_obj_t *s_tab_btn[TAB_COUNT], *s_tab_l[TAB_COUNT];
 static lv_obj_t *s_dot, *s_fresh_l;
 static lv_obj_t *s_budget_btn, *s_budget_l, *s_sort_btn, *s_sort_l, *s_zoom_l, *s_search_btn;
 static lv_obj_t *s_up, *s_down, *s_page_l, *s_pages_l, *s_track, *s_thumb;
-static lv_obj_t *s_popup, *s_staff, *s_staff_l;
+static lv_obj_t *s_popup;
 
 #define SIMILAR 5
 static lv_obj_t *s_detail, *s_desc_img, *s_desc_msg;
@@ -152,10 +156,23 @@ static lv_image_dsc_t s_desc_dsc;
 static uint8_t *s_desc_a8;
 
 #define WELCOME_N 5
-static lv_obj_t *s_welcome, *s_welcome_l;
+#define WELCOME_POOL 12
+static const int WEL_SIZE[WELCOME_N] = {130, 180, 240, 180, 130};
+static const int WEL_LIGHT[WELCOME_N] = {110, 180, 256, 180, 110};
+static lv_obj_t *s_welcome, *s_wel_back, *s_wel_title, *s_wel_price, *s_wel_old, *s_wel_off, *s_wel_off_l, *s_wel_count;
 static bake_t s_wel[WELCOME_N];
-static int s_wel_first;
+static int32_t s_wel_pool[WELCOME_POOL], s_wel_id[WELCOME_N];
+static int s_wel_n, s_wel_first;
 static uint32_t s_wel_at;
+
+// Anonymous counters since power-on, for the manager screen. RAM only.
+#define TOP_N 5
+#define VIEWS_MAX 64
+#define MISS_MAX 5
+static struct { int32_t id; int n; } s_views[VIEWS_MAX];
+static struct { char q[24]; int n; } s_miss[MISS_MAX];
+static int s_visits, s_opened, s_searches;
+static lv_obj_t *s_staff, *s_staff_l, *s_stat_l[4], *s_top_l[TOP_N], *s_top_bar[TOP_N], *s_top_n[TOP_N], *s_miss_l[MISS_MAX];
 
 static lv_obj_t *s_portal, *s_portal_note;
 static bool s_portal_shown, s_last_portal_state;
@@ -199,7 +216,7 @@ static bool get_game(int32_t id, gd_game_t *out)
 
 static bool on_sale(const gd_game_t *g)
 {
-    return g->price > 0 && g->old_price > g->price;
+    return g->price > 0 && g->old_price > g->price && gd_now_ms() - g->sale_seen_ms < SALE_FRESH_MS;
 }
 
 static lv_obj_t *mk_obj(lv_obj_t *parent, int x, int y, int w, int h)
@@ -412,6 +429,8 @@ typedef struct {
     uint32_t tint;              // background beside and below the cover
     uint32_t corner;            // colour behind the rounded corners
     int light;                  // 256 = as is, lower = dimmed towards corner
+    const uint16_t *back;       // optional tiled backdrop (GD_W x 4) seen through the corners
+    int back_x, back_y;         // position of the picture on it
 } bake_opt_t;
 
 static void set_dsc(lv_image_dsc_t *d, const void *px, lv_color_format_t cf, int w, int h, int bpp)
@@ -475,10 +494,15 @@ static void bake(bake_t *b, uint16_t *px, const gd_game_t *g, const bake_opt_t *
             if (a == 256) {
                 continue;
             }
-            uint16_t *p[4] = {&px[y * w + x], &px[y * w + w - 1 - x],
-                              &px[(h - 1 - y) * w + x], &px[(h - 1 - y) * w + w - 1 - x]};
             for (int k = 0; k < 4; k++) {
-                *p[k] = dither565(mix(rgb_of565(*p[k]), corner, a), x, y);
+                int cx = k & 1 ? w - 1 - x : x, cy = k & 2 ? h - 1 - y : y;
+                uint16_t *p = &px[cy * w + cx];
+                if (o->back) {
+                    uint16_t bc = o->back[((cy + o->back_y) & 3) * GD_W + cx + o->back_x];
+                    *p = a ? dither565(mix(rgb_of565(*p), rgb_of565(bc), a), cx, cy) : bc;
+                } else {
+                    *p = dither565(mix(rgb_of565(*p), corner, a), cx, cy);
+                }
             }
         }
     }
@@ -544,6 +568,7 @@ static void build_slots(void)
         int col = L->cols - 1 - i % L->cols;
         s->card = mk_obj(s_grid, col * (L->w + GRID_GAP), (i / L->cols) * (L->h + GRID_GAP), L->w, L->h);
         lv_obj_add_flag(s->card, LV_OBJ_FLAG_CLICKABLE);
+        show(s->card, false);
         lv_obj_set_style_radius(s->card, 16, 0);
         border(s->card, 0xFFFFFF, 0);
         lv_obj_set_style_border_post(s->card, true, 0);
@@ -616,6 +641,7 @@ static void fill_slot(int i, int32_t id)
     show(s->ph, !g.cover_loaded);
     lv_label_set_text(s->ph, gd_console_name(g.console));
     set_chip(s->chip, s->chip_l, g.console);
+    show(s->chip, g.cover_loaded);      // without a cover the console name is already the picture
     set_title(s->title, g.title, lv_obj_get_style_text_font(s->title, 0), lv_obj_get_style_width(s->title, 0));
     char p[24];
     fmt_price(g.price, p, sizeof(p));
@@ -636,17 +662,35 @@ static int page_count(void)
     return n < 1 ? 1 : n;
 }
 
+static lv_timer_t *s_fill_timer;
+static int s_fill_next;
+static uint32_t s_fill_t0;
+
+static void fill_step(lv_timer_t *t)
+{
+    int k = s_page * per_page() + s_fill_next;
+    if (s_fill_next < per_page() && k < s_list_n) {
+        fill_slot(s_fill_next++, s_list[k]);
+        return;
+    }
+    lv_timer_pause(t);
+    ESP_LOGI(TAG, "page %d ready in %u ms", s_page + 1, (unsigned)(gd_now_ms() - s_fill_t0));
+}
+
 static void fill_page(void)
 {
     int pages = page_count(), pp = per_page();
     s_page = LV_CLAMP(0, s_page, pages - 1);
     int total = LAYOUTS[s_view].cols * LAYOUTS[s_view].rows;
-    uint32_t t0 = gd_now_ms();
     for (int i = 0; i < total; i++) {
-        int k = s_page * pp + i;
-        fill_slot(i, (i < pp && k < s_list_n) ? s_list[k] : 0);
+        s_slot[i].id = 0;       // a card that is about to change must not open the old game
+        if (i >= pp || s_page * pp + i >= s_list_n) {
+            show(s_slot[i].card, false);
+        }
     }
-    ESP_LOGI(TAG, "page %d/%d ready in %u ms", s_page + 1, pages, (unsigned)(gd_now_ms() - t0));
+    s_fill_next = 0;
+    s_fill_t0 = gd_now_ms();
+    lv_timer_resume(s_fill_timer);
     show(s_empty, s_list_n == 0);
     if (s_list_n == 0) {
         show(s_empty_btn, g_in_stock_count > 0);
@@ -823,8 +867,30 @@ static void set_view(view_mode_t v)
     ESP_LOGI(TAG, "view mode %d", (int)v);
 }
 
+static void note_search(void)
+{
+    if (!s_search_open || strlen(s_query) < 3) {
+        return;
+    }
+    s_searches++;
+    if (s_list_n > 0 || s_budget) {
+        return;
+    }
+    int k = 0;
+    while (k < MISS_MAX - 1 && s_miss[k].n && strcmp(s_miss[k].q, s_query) != 0) {
+        k++;
+    }
+    int n = strcmp(s_miss[k].q, s_query) == 0 ? s_miss[k].n + 1 : 1;
+    memmove(&s_miss[1], &s_miss[0], (size_t)k * sizeof(s_miss[0]));     // latest first
+    snprintf(s_miss[0].q, sizeof(s_miss[0].q), "%s", s_query);
+    s_miss[0].n = n;
+}
+
 static void set_search(bool open, bool kb)
 {
+    if (!open) {
+        note_search();
+    }
     if (kb && s_view != VIEW_3X3) {
         set_view(VIEW_3X3);     // one full row of results fits above the keyboard
     }
@@ -1090,6 +1156,23 @@ static int find_similar(const gd_game_t *g, int32_t *out)
     return n;
 }
 
+static void note_view(int32_t id)
+{
+    int low = 0;
+    s_opened++;
+    for (int i = 0; i < VIEWS_MAX; i++) {
+        if (s_views[i].id == id) {
+            s_views[i].n++;
+            return;
+        }
+        if (s_views[i].n < s_views[low].n) {
+            low = i;
+        }
+    }
+    s_views[low].id = id;       // a full table drops its least viewed game
+    s_views[low].n = 1;
+}
+
 static void open_details(int32_t id)
 {
     static gd_game_t g, o;
@@ -1098,6 +1181,7 @@ static void open_details(int32_t id)
     }
     close_details();
     s_detail_id = id;
+    note_view(id);
     s_hero_cover = g.cover_loaded;
     uint32_t tint = cover_tint(&g);
 
@@ -1214,61 +1298,147 @@ static void update_detail(void)
 }
 
 // ---- welcome screen ----------------------------------------------------------
-static void welcome_fill(void)
+// Games for the spotlight: the biggest discounts, then whatever has a cover.
+static void welcome_pick(void)
 {
-    static const int size[WELCOME_N] = {130, 180, 240, 180, 130};
-    static const int light[WELCOME_N] = {110, 180, 256, 180, 110};
-    static gd_game_t g;
-    int32_t ids[WELCOME_N] = {0};
-    int n = 0;
+    int off[WELCOME_POOL];
+    s_wel_n = 0;
     data_lock();
-    for (int k = 0; g_games && k < g_game_count && n < WELCOME_N; k++) {
-        const gd_game_t *c = &g_games[(s_wel_first + k) % g_game_count];
-        if (c->in_stock && c->cover_loaded) {
-            ids[n++] = c->id;
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        const gd_game_t *g = &g_games[i];
+        if (!g->in_stock || !g->cover_loaded) {
+            continue;
         }
+        int d = on_sale(g) ? (g->old_price - g->price) * 100 / g->old_price : 0, k = s_wel_n;
+        while (k > 0 && off[k - 1] < d) {
+            k--;
+        }
+        if (k >= WELCOME_POOL) {
+            continue;
+        }
+        if (s_wel_n < WELCOME_POOL) {
+            s_wel_n++;
+        }
+        for (int m = s_wel_n - 1; m > k; m--) {
+            off[m] = off[m - 1];
+            s_wel_pool[m] = s_wel_pool[m - 1];
+        }
+        off[k] = d;
+        s_wel_pool[k] = g->id;
     }
     data_unlock();
+}
+
+static void welcome_fill(void)
+{
+    static gd_game_t g;
     uint16_t *px = s_over_px;
+    uint32_t tint = C_HEAD;
+    int32_t mid = s_wel_n ? s_wel_pool[(s_wel_first + WELCOME_N / 2) % s_wel_n] : 0;
+    bool have = mid && get_game(mid, &g);
+    if (have) {
+        tint = cover_tint(&g);
+        set_text(s_wel_title, g.title);
+        char p[24];
+        fmt_price(g.price, p, sizeof(p));
+        lv_label_set_text(s_wel_price, p);
+        lv_obj_set_style_text_color(s_wel_price, lv_color_hex(on_sale(&g) ? C_AMBER : C_TEXT), 0);
+        set_sale(s_wel_old, s_wel_off, s_wel_off_l, &g);
+        lv_obj_align(s_wel_price, LV_ALIGN_TOP_MID, 0, 416);
+        lv_obj_align_to(s_wel_old, s_wel_price, LV_ALIGN_OUT_LEFT_MID, -20, 0);
+        lv_obj_align_to(s_wel_off, s_wel_price, LV_ALIGN_OUT_RIGHT_MID, 20, 0);
+    }
+    show(s_wel_title, have);
+    show(s_wel_price, have);
+    if (!have) {
+        show(s_wel_old, false);
+        show(s_wel_off, false);
+    }
+    if (s_back_px) {            // a soft spotlight in the colour of the middle cover
+        rgb_t t = rgb_of(tint), b = rgb_of(C_BG);
+        for (int x = 0; x < GD_W; x++) {
+            int a = 256 - abs(x - GD_W / 2) * 256 / (GD_W / 2);
+            rgb_t c = mix(t, b, a * a / 256);
+            for (int y = 0; y < 4; y++) {
+                s_back_px[y * GD_W + x] = dither565(c, x, y);
+            }
+        }
+        set_dsc(&s_back_dsc, s_back_px, LV_COLOR_FORMAT_RGB565, GD_W, 4, 2);
+        lv_image_set_src(s_wel_back, &s_back_dsc);
+        lv_obj_invalidate(s_wel_back);
+    }
     for (int i = 0; i < WELCOME_N; i++) {
-        show(s_wel[i].img, ids[i] != 0);
-        if (px && ids[i] && get_game(ids[i], &g)) {
-            bake_opt_t o = {.w = size[i], .h = size[i], .size = size[i], .rad = 18, .left = C_BG,
-                            .tint = C_BG, .corner = C_BG, .light = light[i]};
+        int32_t id = i < s_wel_n ? s_wel_pool[(s_wel_first + i) % s_wel_n] : 0;
+        if (s_wel_n && s_wel_n < WELCOME_N) {
+            id = i == WELCOME_N / 2 ? mid : 0;
+        }
+        s_wel_id[i] = id;
+        show(s_wel[i].img, id != 0);
+        if (px && id && get_game(id, &g)) {
+            int cx = lv_obj_get_style_x(s_wel[i].img, 0) + WEL_SIZE[i] / 2;
+            int a = 256 - abs(cx - GD_W / 2) * 256 / (GD_W / 2);
+            rgb_t c = mix(rgb_of(tint), rgb_of(C_BG), a * a / 256);
+            uint32_t back = ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.b;
+            bake_opt_t o = {.w = WEL_SIZE[i], .h = WEL_SIZE[i], .size = WEL_SIZE[i], .rad = 18, .left = back,
+                            .tint = back, .corner = back, .light = WEL_LIGHT[i],
+                            .back = s_back_px, .back_x = cx - WEL_SIZE[i] / 2,
+                            .back_y = lv_obj_get_style_y(s_wel[i].img, 0)};
             bake(&s_wel[i], px, &g, &o);
         }
-        px = px ? px + size[i] * size[i] : NULL;
+        px = px ? px + WEL_SIZE[i] * WEL_SIZE[i] : NULL;
     }
-    lv_label_set_text_fmt(s_welcome_l, "%d משחקים מחכים לכם במלאי", g_in_stock_count);
+    lv_label_set_text_fmt(s_wel_count, "%d משחקים במלאי בסניף", g_in_stock_count);
     s_wel_at = lv_tick_get();
 }
 
 static void welcome_close(lv_event_t *e)
 {
     (void)e;
+    s_visits++;
     show(s_welcome, false);
+}
+
+static void welcome_game(lv_event_t *e)
+{
+    int32_t id = s_wel_id[(int)(intptr_t)lv_event_get_user_data(e)];
+    welcome_close(NULL);
+    if (id) {
+        open_details(id);
+    }
 }
 
 static void build_welcome(void)
 {
     static const int cx[WELCOME_N] = {112, 288, 512, 736, 912};
-    static const int size[WELCOME_N] = {130, 180, 240, 180, 130};
     s_welcome = mk_overlay(welcome_close);
     fill(s_welcome, C_BG, 0);
-    lv_obj_t *logo = mk_obj(s_welcome, 468, 36, 88, 56);
+    s_wel_back = lv_image_create(s_welcome);
+    lv_obj_set_size(s_wel_back, GD_W, GD_H);
+    lv_image_set_inner_align(s_wel_back, LV_IMAGE_ALIGN_TILE);
+    lv_obj_t *logo = mk_obj(s_welcome, 912, 24, 88, 56);
     fill(logo, C_RED, 16);
     lv_obj_center(mk_label(logo, "BUG", &gd_font_32, 0xFFFFFF));
+    s_wel_count = mk_text(s_welcome, 24, 40, 300, 28, "", &gd_font_20, C_MUTED, true);
+    lv_obj_set_style_text_align(s_wel_count, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_t *t = mk_label(s_welcome, "מה משחקים היום?", &gd_font_48, C_TEXT);
     lv_obj_set_style_base_dir(t, LV_BASE_DIR_RTL, 0);
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 104);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 28);
     for (int i = 0; i < WELCOME_N; i++) {
         s_wel[i].img = lv_image_create(s_welcome);
-        lv_obj_set_pos(s_wel[i].img, cx[i] - size[i] / 2, 304 - size[i] / 2);
+        lv_obj_set_pos(s_wel[i].img, cx[i] - WEL_SIZE[i] / 2, 232 - WEL_SIZE[i] / 2);
+        lv_obj_add_flag(s_wel[i].img, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(s_wel[i].img, welcome_game, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
-    s_welcome_l = mk_label(s_welcome, "", &gd_font_24, C_MUTED);
-    lv_obj_set_style_base_dir(s_welcome_l, LV_BASE_DIR_RTL, 0);
-    lv_obj_align(s_welcome_l, LV_ALIGN_TOP_MID, 0, 444);
-    lv_obj_t *b = mk_obj(s_welcome, 352, 494, 320, 70);
+    s_wel_title = mk_text(s_welcome, 162, 372, 700, 40, "", &gd_font_32, C_TEXT, false);
+    lv_obj_set_style_text_align(s_wel_title, LV_TEXT_ALIGN_CENTER, 0);
+    s_wel_price = mk_label(s_welcome, "", &gd_font_48, C_TEXT);
+    s_wel_old = mk_label(s_welcome, "", &gd_font_24, C_MUTED);
+    lv_obj_set_style_text_decor(s_wel_old, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+    s_wel_off = mk_chip(s_welcome, 0, 0, 40, &gd_font_24, &s_wel_off_l);
+    lv_obj_set_style_bg_color(s_wel_off, lv_color_hex(C_AMBER), 0);
+    lv_obj_set_style_radius(s_wel_off, 10, 0);
+    lv_obj_set_style_text_color(s_wel_off_l, lv_color_hex(C_INK), 0);
+    lv_obj_t *b = mk_obj(s_welcome, 352, 502, 320, 70);
     fill(b, C_RED, 35);
     lv_obj_t *bl = mk_label(b, "געו כדי להתחיל", &gd_font_32, 0xFFFFFF);
     lv_obj_set_style_base_dir(bl, LV_BASE_DIR_RTL, 0);
@@ -1290,22 +1460,78 @@ static void welcome_open(void)
     if (s_view != VIEW_3X3) {
         set_view(VIEW_3X3);
     }
+    s_wel_first = 0;
+    welcome_pick();
+    if (s_wel_n >= WELCOME_N) {
+        s_wel_first = s_wel_n - WELCOME_N / 2;  // start with the best deal in the middle
+    }
     welcome_fill();
     lv_obj_move_foreground(s_welcome);
     show(s_welcome, true);
 }
 
-// ---- staff panel (hold the BUG logo for two seconds) ---------------------------
+// ---- manager screen (hold the BUG logo for two seconds) ---------------------------
 static void staff_update(void)
 {
     if (!s_staff || lv_obj_has_flag(s_staff, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
-    char t[320];
-    snprintf(t, sizeof(t),
-             "רשת: %s\nכתובת: %s\nמשחקים במלאי: %d\nעטיפות שמורות: %d\nמצב: %s\nגרסה: " GD_FW_VERSION,
-             g_status.wifi_connected ? (g_status.ssid[0] ? g_status.ssid : "Wi-Fi") : "לא מחובר",
-             g_status.wifi_connected ? g_status.ip : "-", g_in_stock_count, g_status.covers_loaded,
+    static gd_game_t g;
+    char t[256];
+    int sales = 0;
+    data_lock();
+    for (int i = 0; g_games && i < g_game_count; i++) {
+        sales += g_games[i].in_stock && on_sale(&g_games[i]);
+    }
+    data_unlock();
+    const int stat[4] = {s_visits, s_opened, s_searches, sales};
+    for (int i = 0; i < 4; i++) {
+        snprintf(t, sizeof(t), "%d", stat[i]);
+        set_text(s_stat_l[i], t);
+    }
+
+    bool used[VIEWS_MAX] = {false};
+    int most = 0;
+    for (int r = 0; r < TOP_N; r++) {
+        int b = -1;
+        for (int i = 0; i < VIEWS_MAX; i++) {
+            if (!used[i] && s_views[i].n > 0 && (b < 0 || s_views[i].n > s_views[b].n)) {
+                b = i;
+            }
+        }
+        bool on = b >= 0 && get_game(s_views[b].id, &g);
+        if (b >= 0) {
+            used[b] = true;
+        }
+        show(s_top_l[r], on || r == 0);
+        show(s_top_n[r], on);
+        show(s_top_bar[r], on);
+        if (on) {
+            most = most ? most : s_views[b].n;
+            set_text(s_top_l[r], g.title);
+            snprintf(t, sizeof(t), "%d", s_views[b].n);
+            set_text(s_top_n[r], t);
+            int w = LV_MAX(400 * s_views[b].n / most, 8);
+            lv_obj_set_width(s_top_bar[r], w);
+            lv_obj_set_x(s_top_bar[r], 996 - w);
+        } else if (r == 0) {
+            set_text(s_top_l[0], "עוד לא נפתחו משחקים");
+        }
+    }
+    for (int i = 0; i < MISS_MAX; i++) {
+        t[0] = 0;
+        if (s_miss[i].n) {
+            snprintf(t, sizeof(t), s_miss[i].n > 1 ? "%s  (x%d)" : "%s", s_miss[i].q, s_miss[i].n);
+        } else if (i == 0) {
+            snprintf(t, sizeof(t), "אין כרגע");
+        }
+        set_text(s_miss_l[i], t);
+    }
+
+    unsigned up = (unsigned)(gd_now_ms() / 60000);
+    snprintf(t, sizeof(t), "נספר מאז ההפעלה, לפני %u שעות ו-%u דקות\nרשת: %s, כתובת: %s, %s", up / 60, up % 60,
+             g_status.wifi_connected ? (g_status.ssid[0] ? g_status.ssid : "Wi-Fi") : "לא מחובר לרשת",
+             g_status.wifi_connected ? g_status.ip : "-",
              g_status.syncing ? "מסנכרן מול האתר" : (g_status.server_online ? "מעודכן מהאתר" : "מוצג מהזיכרון"));
     set_text(s_staff_l, t);
 }
@@ -1339,16 +1565,33 @@ static void logo_press(lv_event_t *e)
 
 static void build_staff(void)
 {
-    s_staff = mk_overlay(staff_close);
-    lv_obj_t *p = mk_obj(s_staff, 252, 100, 520, 400);
-    lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE);
-    fill(p, 0x101823, 20);
-    border(p, 0x4B6584, 2);
-    mk_text(p, 28, 22, 460, 32, "מסך צוות", &gd_font_24, C_TEXT, true);
-    s_staff_l = mk_text(p, 28, 70, 460, 220, "", &gd_font_20, C_MUTED, true);
-    lv_obj_set_style_text_line_space(s_staff_l, 8, 0);
-    mk_btn(p, 268, 312, 222, 60, C_RED, 14, I_SYNC "  סנכרון עכשיו", &gd_font_20, sync_click, NULL, NULL);
-    mk_btn(p, 28, 312, 222, 60, C_CTRL, 14, "סגירה", &gd_font_20, staff_close, NULL, NULL);
+    static const char *stat[4] = {"ביקורים", "משחקים שנפתחו", "חיפושים", "במבצע עכשיו"};
+    static const uint32_t color[4] = {0x60A5FA, C_GREEN, 0xC084FC, C_AMBER};
+    s_staff = mk_overlay(NULL);
+    fill(s_staff, C_BG, 0);
+    mk_text(s_staff, 500, 24, 496, 42, "מסך מנהל", &gd_font_32, C_TEXT, true);
+    mk_btn(s_staff, 28, 16, 132, 56, C_CTRL, 16, I_CLOSE "  סגירה", &gd_font_20, staff_close, NULL, NULL);
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *c = mk_obj(s_staff, 28 + (3 - i) * 245, 88, 233, 108);
+        fill(c, C_CARD, 16);
+        s_stat_l[i] = mk_text(c, 16, 6, 201, 58, "0", &gd_font_48, color[i], false);
+        mk_text(c, 16, 70, 201, 28, stat[i], &gd_font_20, C_MUTED, true);
+    }
+    mk_text(s_staff, 496, 214, 500, 32, "המשחקים הנצפים ביותר", &gd_font_24, C_TEXT, true);
+    for (int i = 0; i < TOP_N; i++) {
+        int y = 256 + i * 48;
+        s_top_l[i] = mk_text(s_staff, 496, y, 500, 24, "", &gd_font_20, C_TEXT, false);
+        s_top_bar[i] = mk_obj(s_staff, 988, y + 28, 8, 10);
+        fill(s_top_bar[i], C_BLUE, 5);
+        s_top_n[i] = mk_text(s_staff, 496, y + 18, 90, 26, "", &gd_font_20, C_MUTED, false);
+        lv_obj_set_style_text_align(s_top_n[i], LV_TEXT_ALIGN_LEFT, 0);
+    }
+    mk_text(s_staff, 28, 214, 420, 32, "חיפשו ולא מצאו", &gd_font_24, C_TEXT, true);
+    for (int i = 0; i < MISS_MAX; i++) {
+        s_miss_l[i] = mk_text(s_staff, 28, 262 + i * 44, 420, 32, "", &gd_font_24, C_AMBER, false);
+    }
+    s_staff_l = mk_text(s_staff, 280, 522, 716, 60, "", &gd_font_20, C_MUTED, true);
+    mk_btn(s_staff, 28, 520, 222, 60, C_RED, 14, I_SYNC "  סנכרון עכשיו", &gd_font_20, sync_click, NULL, NULL);
     show(s_staff, false);
 }
 
@@ -1439,6 +1682,10 @@ static void refresh_covers(void)
         }
     }
     if (s_detail && !s_hero_cover && get_game(s_detail_id, &g) && g.cover_loaded) {
+        s_opened--;             // a redraw, not a new view
+        for (int i = 0; i < VIEWS_MAX; i++) {
+            s_views[i].n -= s_views[i].id == s_detail_id;
+        }
         open_details(s_detail_id);
     }
 }
@@ -1446,8 +1693,10 @@ static void refresh_covers(void)
 static void ui_tick(lv_timer_t *t)
 {
     (void)t;
-    if (g_ui_catalog_dirty) {
+    static uint32_t filtered_at;
+    if (g_ui_catalog_dirty || lv_tick_elaps(filtered_at) >= 600000u) {     // also expires old discounts
         g_ui_catalog_dirty = false;
+        filtered_at = lv_tick_get();
         apply_filters(true);    // a background sync must not throw a shopper to page 1
     }
     if (g_ui_covers_dirty) {
@@ -1461,8 +1710,9 @@ static void ui_tick(lv_timer_t *t)
         return;
     }
     if (welcome_visible()) {
-        if (lv_tick_elaps(s_wel_at) >= WELCOME_STEP_MS && g_game_count > 0) {
-            s_wel_first = (s_wel_first + 1) % g_game_count;
+        if (lv_tick_elaps(s_wel_at) >= WELCOME_STEP_MS) {
+            welcome_pick();     // prices and stock may have changed meanwhile
+            s_wel_first = s_wel_n ? (s_wel_first + 1) % s_wel_n : 0;
             welcome_fill();
         }
     } else if (g_in_stock_count > 0 && lv_display_get_inactive_time(NULL) >= IDLE_RESET_MS) {
@@ -1604,6 +1854,7 @@ void gd_ui_init(void)
     build_staff();
     build_welcome();
 
+    s_fill_timer = lv_timer_create(fill_step, 16, NULL);
     build_slots();
     apply_filters(false);
     lv_timer_create(ui_tick, 250, NULL);

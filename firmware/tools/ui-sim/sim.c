@@ -156,6 +156,7 @@ int main(int argc, char **argv)
             g->console = DEMO[i].c;
             g->price = DEMO[i].p;
             g->old_price = DEMO[i].old;
+            g->sale_seen_ms = s_ms;
             char p[300];
             snprintf(p, sizeof(p), "%s/%d.rgb565", argv[1], i);
             FILE *f = fopen(p, "rb");
@@ -188,6 +189,7 @@ int main(int argc, char **argv)
     lv_indev_set_read_cb(in, touch);
 
     gd_ui_init();
+    run(20);                          shot("00-cascade");
     run(500);                         shot("01-home");
     s_flushed = 0; run(5000);         printf("idle redraw in 5 s: %d px\n", s_flushed);
     tap(38, 520);                     shot("02-page2");
@@ -211,11 +213,18 @@ int main(int argc, char **argv)
     tap(500, 480); run(600);          shot("15-details-similar");
     tap(90, 56);
     g_games[4].price = 45; g_ui_catalog_dirty = true; run(600);
-    hold(970, 32, 2300);              shot("16-staff");
-    tap(370, 440);
+    for (int i = 0; i < 6; i++) {           // some use, for the manager screen
+        static const int x[] = {900, 600, 900, 280, 900, 600}, y[] = {200, 200, 200, 340, 200, 500};
+        tap(x[i], y[i]); tap(90, 56);
+    }
+    tap(610, 32); tap(460, 460); tap(870, 385); tap(150, 385); tap(920, 565); tap(200, 95);
+    for (int i = 0; i < 7; i++) { run(121000); tap(500, 535); }
+    hold(970, 32, 2300);              shot("16-manager");
+    tap(139, 550); tap(90, 44);
     run(121000);                      shot("17-welcome");
     run(4200);                        shot("18-welcome-next");
-    tap(500, 500);                    shot("19-after-welcome");
+    tap(500, 230); run(600);          shot("18b-welcome-game");
+    tap(90, 56);                      shot("19-after-welcome");
     g_status.portal_active = true; run(600); shot("20-wifi-setup");
     g_status.portal_active = false; run(600);
     g_game_count = g_in_stock_count = 0; memset(g_console_counts, 0, sizeof(g_console_counts));

@@ -1256,6 +1256,7 @@ static void parse_bug_category_prices(const char *html, int len, int *matched_ou
                             if (g) {
                                 (*matched_out)++;
                                 g->old_price = regular > price ? regular : 0;
+                                g->sale_seen_ms = gd_now_ms();
                                 if (g->price != price) {
                                     ESP_LOGI(TAG, "live price %ld '%s': %d -> %d ILS",
                                              (long)pid, g->title, g->price, price);

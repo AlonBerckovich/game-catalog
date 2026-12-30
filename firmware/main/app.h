@@ -46,6 +46,7 @@ typedef struct {
     gd_console_t console;
     int price;
     int old_price;               // regular price while on sale, 0 otherwise
+    uint32_t sale_seen_ms;       // when the site last confirmed the sale
     bool in_stock;
     uint8_t *cover_data;
     lv_image_dsc_t cover;
